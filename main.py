@@ -1,321 +1,463 @@
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
 import cv2
 import numpy as np
 
-# =========================
-# BOUNDING BOX FUNCTION
-# =========================
 
-def draw_bounding_boxes(frame, fg_mask, min_area=800):
+@dataclass
+class BBox:
+    x: int
+    y: int
+    w: int
+    h: int
+    area: int
+    aspect_ratio: float
+    color_score: float = 0.0
+    color_label: str = "unknown"
+    color_breakdown: Dict[str, float] = field(default_factory=dict)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask)
 
-    output = frame.copy()
+@dataclass
+class PipelineDebugData:
+    roi_mask: Optional[np.ndarray] = None
+    fg_mask_raw: Optional[np.ndarray] = None
+    fg_mask_filtered: Optional[np.ndarray] = None
+    fg_mask_final: Optional[np.ndarray] = None
+    color_debug: Optional[np.ndarray] = None
 
-    for i in range(1, num_labels):
 
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
+@dataclass
+class ColorFilterConfig:
+    min_score: float = 0.12
 
-        # filtro area minima
-        if area < min_area:
-            continue
+    # Red isolation: avoid orange/brown parquet tones.
+    red_lower_1: Tuple[int, int, int] = (0, 100, 70)
+    red_upper_1: Tuple[int, int, int] = (7, 255, 255)
+    red_lower_2: Tuple[int, int, int] = (173, 100, 70)
+    red_upper_2: Tuple[int, int, int] = (180, 255, 255)
 
-        # filtro aspect ratio umano
-        aspect_ratio = h / (w + 1e-5)
+    # White: require some saturation to reject beige/yellow floor reflections.
+    white_lower: Tuple[int, int, int] = (0, 45, 190)
+    white_upper: Tuple[int, int, int] = (180, 120, 255)
 
-        if aspect_ratio < 1.0:
-            continue
+    # Gray / black: require enough saturation to reject neutral shadows on parquet.
+    gray_lower: Tuple[int, int, int] = (0, 50, 70)
+    gray_upper: Tuple[int, int, int] = (180, 110, 170)
+    black_lower: Tuple[int, int, int] = (0, 45, 10)
+    black_upper: Tuple[int, int, int] = (180, 140, 75)
 
-        # disegna bbox
-        cv2.rectangle(
-            output,
-            (x, y),
-            (x + w, y + h),
-            (0, 255, 0),
-            2
+    # Parquet exclusion band: orange/yellow-brown wood tones.
+    parquet_lower: Tuple[int, int, int] = (10, 50, 40)
+    parquet_upper: Tuple[int, int, int] = (25, 150, 255)
+
+    # Floor-blob rejection for detached dark components on parquet.
+    floor_blob_labels: Tuple[str, ...] = ("black",)
+    floor_blob_bottom_region_ratio: float = 0.62
+    floor_blob_min_bottom_minus_top: float = 0.14
+    floor_blob_min_mean_y_ratio: float = 0.54
+
+
+@dataclass
+class DetectionConfig:
+    video_path: str = "./dataset/videos/frontal_out13.mp4"
+    output_path: str = "./tmp_output/output_mask.mp4"
+    min_area: int = 800
+    min_aspect_ratio: float = 1.0
+    mog2_history: int = 400
+    mog2_var_threshold: int = 64
+    warmup_frames: int = 100
+    steady_learning_rate: float = 0.001
+    binary_threshold: int = 200
+    open_kernel_size: Tuple[int, int] = (3, 3)
+    close_kernel_size: Tuple[int, int] = (11, 11)
+    roi_points: Tuple[Tuple[int, int], ...] = (
+        (0, 1295),
+        (0, 1678),
+        (3840, 1678),
+        (3840, 1415),
+        (3115, 1000),
+        (600, 960),
+    )
+    show_debug: bool = True
+    show_color_debug: bool = True
+    output_mask_only: bool = True
+
+
+class ColorFilter:
+    def __init__(self, config: ColorFilterConfig):
+        self.config = config
+        self.last_debug_frame: Optional[np.ndarray] = None
+
+    def compute_score(self, frame: np.ndarray, bbox: BBox, foreground_mask: np.ndarray) -> float:
+        _, combined_mask, _, _, foreground_area = self._analyze(frame, bbox, foreground_mask)
+        return self._mask_score(combined_mask, foreground_area)
+
+    def is_valid(self, frame: np.ndarray, bbox: BBox, foreground_mask: np.ndarray) -> bool:
+        score, combined_mask, label, breakdown, _ = self._analyze(frame, bbox, foreground_mask)
+        bbox.color_score = score
+        bbox.color_label = label
+        bbox.color_breakdown = breakdown
+        is_valid = score >= self.config.min_score
+        if is_valid and self._looks_like_floor_blob(frame, bbox, foreground_mask, combined_mask, label):
+            print(
+                f"[DEBUG] Rejected floor-like {label} bbox @ ({bbox.x},{bbox.y}) "
+                f"- Score: {score:.3f}"
+            )
+            is_valid = False
+        if is_valid:
+            print(
+                f"[DEBUG] BBox @ ({bbox.x},{bbox.y}) - "
+                f"Winner: {label} - Score: {score:.3f}"
+            )
+        return is_valid
+
+    def _analyze(
+        self,
+        frame: np.ndarray,
+        bbox: BBox,
+        foreground_mask: np.ndarray,
+    ) -> Tuple[float, np.ndarray, str, Dict[str, float], int]:
+        roi = self._extract_roi(frame, bbox)
+        foreground_roi = self._extract_roi(foreground_mask, bbox)
+        foreground_area = int(cv2.countNonZero(foreground_roi)) if foreground_roi.size > 0 else 0
+
+        if roi.size == 0 or foreground_area == 0:
+            self.last_debug_frame = None
+            return 0.0, np.zeros((1, 1), dtype=np.uint8), "unknown", {}, foreground_area
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        masks = self._build_masks(hsv)
+        combined_mask = np.zeros(roi.shape[:2], dtype=np.uint8)
+
+        scores: Dict[str, float] = {}
+        for label, mask in masks.items():
+            masked_color = cv2.bitwise_and(mask, foreground_roi)
+            combined_mask = cv2.bitwise_or(combined_mask, masked_color)
+            scores[label] = self._mask_score(masked_color, foreground_area)
+
+        total_score = self._mask_score(combined_mask, foreground_area)
+        best_label = max(scores, key=scores.get) if scores else "unknown"
+        self.last_debug_frame = self._compose_debug_frame(roi, masks, foreground_roi, combined_mask, scores, foreground_area)
+        return total_score, combined_mask, best_label, scores, foreground_area
+
+    def _extract_roi(self, frame: np.ndarray, bbox: BBox) -> np.ndarray:
+        height, width = frame.shape[:2]
+        x1 = max(0, bbox.x)
+        y1 = max(0, bbox.y)
+        x2 = min(width, bbox.x + bbox.w)
+        y2 = min(height, bbox.y + bbox.h)
+        return frame[y1:y2, x1:x2]
+
+    def _build_masks(self, hsv: np.ndarray) -> Dict[str, np.ndarray]:
+        parquet_mask = cv2.inRange(hsv, self.config.parquet_lower, self.config.parquet_upper)
+        parquet_exclusion = cv2.bitwise_not(parquet_mask)
+
+        red_1 = cv2.inRange(hsv, self.config.red_lower_1, self.config.red_upper_1)
+        red_2 = cv2.inRange(hsv, self.config.red_lower_2, self.config.red_upper_2)
+        red_mask = cv2.bitwise_or(red_1, red_2)
+        white_mask = cv2.inRange(hsv, self.config.white_lower, self.config.white_upper)
+        gray_mask = cv2.inRange(hsv, self.config.gray_lower, self.config.gray_upper)
+        black_mask = cv2.inRange(hsv, self.config.black_lower, self.config.black_upper)
+
+        masks = {
+            "red": cv2.bitwise_and(red_mask, parquet_exclusion),
+            "white": cv2.bitwise_and(white_mask, parquet_exclusion),
+            "gray": cv2.bitwise_and(gray_mask, parquet_exclusion),
+            "black": cv2.bitwise_and(black_mask, parquet_exclusion),
+        }
+        return masks
+
+    @staticmethod
+    def _mask_score(mask: np.ndarray, bbox_area: int) -> float:
+        if bbox_area <= 0:
+            return 0.0
+        return float(cv2.countNonZero(mask)) / float(bbox_area)
+
+    def _looks_like_floor_blob(
+        self,
+        frame: np.ndarray,
+        bbox: BBox,
+        foreground_mask: np.ndarray,
+        combined_mask: np.ndarray,
+        label: str,
+    ) -> bool:
+        if label not in self.config.floor_blob_labels:
+            return False
+
+        frame_height = frame.shape[0]
+        bbox_bottom = bbox.y + bbox.h
+        if bbox_bottom < frame_height * self.config.floor_blob_bottom_region_ratio:
+            return False
+
+        height = combined_mask.shape[0]
+        if height < 3:
+            return False
+
+        split_1 = height // 3
+        split_2 = (2 * height) // 3
+        foreground_roi = self._extract_roi(foreground_mask, bbox)
+        top_band = combined_mask[:split_1, :]
+        bottom_band = combined_mask[split_2:, :]
+        top_foreground = foreground_roi[:split_1, :]
+        bottom_foreground = foreground_roi[split_2:, :]
+
+        top_score = self._mask_score(top_band, cv2.countNonZero(top_foreground))
+        bottom_score = self._mask_score(bottom_band, cv2.countNonZero(bottom_foreground))
+
+        ys, _ = np.where(combined_mask > 0)
+        if len(ys) == 0:
+            return False
+
+        mean_y_ratio = float(ys.mean()) / float(height)
+        return (
+            (bottom_score - top_score) >= self.config.floor_blob_min_bottom_minus_top
+            and mean_y_ratio >= self.config.floor_blob_min_mean_y_ratio
         )
 
-        # area debug
+    def _compose_debug_frame(
+        self,
+        roi: np.ndarray,
+        masks: Dict[str, np.ndarray],
+        foreground_roi: np.ndarray,
+        combined_mask: np.ndarray,
+        scores: Dict[str, float],
+        foreground_area: int,
+    ) -> np.ndarray:
+        roi_preview = self._resize_panel(roi, target_height=200)
+        panels = [roi_preview]
+
+        foreground_panel = self._resize_panel(cv2.cvtColor(foreground_roi, cv2.COLOR_GRAY2BGR), target_height=200)
+        cv2.putText(
+            foreground_panel,
+            f"fg:{foreground_area}",
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 255, 0),
+            1,
+        )
+        panels.append(foreground_panel)
+
+        ordered_masks = [
+            ("red", masks["red"]),
+            ("white", masks["white"]),
+            ("gray", masks["gray"]),
+            ("black", masks["black"]),
+            ("combined", combined_mask),
+        ]
+
+        for label, mask in ordered_masks:
+            mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+            panel = self._resize_panel(mask_bgr, target_height=200)
+            text = f"{label}:{scores.get(label, self._mask_score(mask, foreground_area)):.3f}"
+            cv2.putText(panel, text, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 1)
+            panels.append(panel)
+
+        return cv2.hconcat(panels)
+
+    @staticmethod
+    def _resize_panel(image: np.ndarray, target_height: int) -> np.ndarray:
+        if image.shape[0] == 0 or image.shape[1] == 0:
+            return np.zeros((target_height, target_height, 3), dtype=np.uint8)
+        scale = target_height / image.shape[0]
+        new_width = max(1, int(image.shape[1] * scale))
+        return cv2.resize(image, (new_width, target_height), interpolation=cv2.INTER_NEAREST)
+
+
+class DetectionPipeline:
+    def __init__(self, config: DetectionConfig, color_filter: ColorFilter):
+        self.config = config
+        self.color_filter = color_filter
+        self.frame_id = 0
+        self.debug_data = PipelineDebugData()
+        self.bg_subtractor = cv2.createBackgroundSubtractorMOG2(
+            history=config.mog2_history,
+            varThreshold=config.mog2_var_threshold,
+            detectShadows=True,
+        )
+        self.kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, config.open_kernel_size)
+        self.kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, config.close_kernel_size)
+        self.roi_points = np.array(config.roi_points, dtype=np.int32)
+
+    def process_frame(self, frame: np.ndarray) -> List[BBox]:
+        roi_mask = self._build_roi_mask(frame.shape[:2])
+        fg_mask_raw, fg_mask_filtered = self._compute_foreground(frame)
+        detections, fg_mask_final = self._extract_detections(frame, fg_mask_filtered, roi_mask)
+
+        self.debug_data = PipelineDebugData(
+            roi_mask=roi_mask,
+            fg_mask_raw=fg_mask_raw,
+            fg_mask_filtered=fg_mask_filtered,
+            fg_mask_final=fg_mask_final,
+            color_debug=self.color_filter.last_debug_frame,
+        )
+
+        self.frame_id += 1
+        return detections
+
+    def _build_roi_mask(self, frame_shape: Tuple[int, int]) -> np.ndarray:
+        roi_mask = np.zeros(frame_shape, dtype=np.uint8)
+        cv2.fillPoly(roi_mask, [self.roi_points], 255)
+        return roi_mask
+
+    def _compute_foreground(self, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        learning_rate = -1 if self.frame_id < self.config.warmup_frames else self.config.steady_learning_rate
+        fg_mask = self.bg_subtractor.apply(frame, learningRate=learning_rate)
+        _, fg_mask = cv2.threshold(
+            fg_mask,
+            self.config.binary_threshold,
+            255,
+            cv2.THRESH_BINARY,
+        )
+        fg_mask_raw = fg_mask.copy()
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, self.kernel_open)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, self.kernel_close)
+        return fg_mask_raw, fg_mask
+
+    def _extract_detections(
+        self,
+        frame: np.ndarray,
+        fg_mask: np.ndarray,
+        roi_mask: np.ndarray,
+    ) -> Tuple[List[BBox], np.ndarray]:
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask)
+        clean_mask = np.zeros_like(fg_mask)
+        detections: List[BBox] = []
+
+        for component_id in range(1, num_labels):
+            bbox = self._component_to_bbox(stats, component_id)
+            if bbox is None:
+                continue
+
+            component_mask = (labels == component_id).astype(np.uint8) * 255
+            overlap = cv2.bitwise_and(component_mask, roi_mask)
+            if cv2.countNonZero(overlap) == 0:
+                continue
+
+            if not self.color_filter.is_valid(frame, bbox, component_mask):
+                continue
+
+            clean_mask[labels == component_id] = 255
+            detections.append(bbox)
+
+        return detections, clean_mask
+
+    def _component_to_bbox(self, stats: np.ndarray, component_id: int) -> Optional[BBox]:
+        x = int(stats[component_id, cv2.CC_STAT_LEFT])
+        y = int(stats[component_id, cv2.CC_STAT_TOP])
+        w = int(stats[component_id, cv2.CC_STAT_WIDTH])
+        h = int(stats[component_id, cv2.CC_STAT_HEIGHT])
+        area = int(stats[component_id, cv2.CC_STAT_AREA])
+        aspect_ratio = h / (w + 1e-5)
+
+        if area < self.config.min_area:
+            return None
+
+        if aspect_ratio < self.config.min_aspect_ratio:
+            return None
+
+        return BBox(x=x, y=y, w=w, h=h, area=area, aspect_ratio=aspect_ratio)
+
+
+class Tracker:
+    def update(self, detections: List[BBox]) -> List[BBox]:
+        return detections
+
+
+def draw_detections(frame: np.ndarray, detections: List[BBox], roi_points: np.ndarray) -> np.ndarray:
+    overlay = frame.copy()
+    cv2.polylines(overlay, [roi_points], True, (0, 255, 0), 3)
+    output = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+
+    for bbox in detections:
+        top_left = (bbox.x, bbox.y)
+        bottom_right = (bbox.x + bbox.w, bbox.y + bbox.h)
+        cv2.rectangle(output, top_left, bottom_right, (0, 255, 0), 2)
+        label = f"{bbox.color_label}:{bbox.color_score:.2f} A:{bbox.area}"
         cv2.putText(
             output,
-            f"A:{area}",
-            (x, y - 10),
+            label,
+            (bbox.x, max(20, bbox.y - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             (0, 255, 0),
-            1
+            1,
         )
 
     return output
 
 
-# =========================
-# CONFIG
-# =========================
-
-VIDEO_PATH = "./dataset/videos/frontal_out13.mp4"
-OUTPUT_PATH = "./tmp_output/output_mask.mp4"
-
-# =========================
-# VIDEO SETUP
-# =========================
-
-cap = cv2.VideoCapture(VIDEO_PATH)
+def ensure_output_dir(path_str: str) -> None:
+    Path(path_str).parent.mkdir(parents=True, exist_ok=True)
 
-if not cap.isOpened():
-    raise Exception(f"Errore apertura video: {VIDEO_PATH}")
-
-width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-fps = cap.get(cv2.CAP_PROP_FPS)
-
-fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-
-writer = cv2.VideoWriter(
-    OUTPUT_PATH,
-    fourcc,
-    fps,
-    (width, height),
-    False
-)
-
-# =========================
-# BACKGROUND SUBTRACTOR
-# =========================
-
-bg_subtractor = cv2.createBackgroundSubtractorMOG2(
-    history=400,
-    varThreshold=64,
-    detectShadows=True
-)
-
-# =========================
-# MORPHOLOGY KERNELS
-# =========================
-
-kernel_open = cv2.getStructuringElement(
-    cv2.MORPH_ELLIPSE,
-    (3, 3)
-)
-
-kernel_close = cv2.getStructuringElement(
-    cv2.MORPH_ELLIPSE,
-    (11, 11)
-)
-
-# =========================
-# ROI (CAMPO)
-# =========================
-
-pts = np.array([
-    [0, 1295],
-    [0, 1678],
-    [3840, 1678],
-    [3840, 1415],
-    [3115, 1000],
-    [600, 960]
-], np.int32)
-
-# =========================
-# WINDOWS
-# =========================
-
-cv2.namedWindow("Original", cv2.WINDOW_NORMAL)
-cv2.namedWindow("Bounding Boxes", cv2.WINDOW_NORMAL)
-cv2.namedWindow("Foreground RAW", cv2.WINDOW_NORMAL)
-cv2.namedWindow("Foreground FINAL", cv2.WINDOW_NORMAL)
-
-cv2.resizeWindow("Original", 800, 450)
-cv2.resizeWindow("Bounding Boxes", 800, 450)
-cv2.resizeWindow("Foreground RAW", 800, 450)
-cv2.resizeWindow("Foreground FINAL", 800, 450)
-
-# =========================
-# LOOP
-# =========================
-
-frame_id = 0
-
-while True:
-
-    ret, frame = cap.read()
-
-    if not ret:
-        break
-
-    # =========================
-    # ROI MASK
-    # =========================
-
-    roi_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-
-    cv2.fillPoly(
-        roi_mask,
-        [pts],
-        255
-    )
-
-    # =========================
-    # ROI OVERLAY VISUALIZATION
-    # =========================
-
-    overlay = frame.copy()
-
-    cv2.polylines(
-        overlay,
-        [pts],
-        True,
-        (0, 255, 0),
-        3
-    )
-
-    frame_roi_visual = cv2.addWeighted(
-        overlay,
-        0.6,
-        frame,
-        0.4,
-        0
-    )
-
-    # =========================
-    # BACKGROUND SUBTRACTION
-    # =========================
-
-    if frame_id < 100:
-        lr = -1
-    else:
-        lr = 0.001
-
-    fg_mask = bg_subtractor.apply(
-        frame,
-        learningRate=lr
-    )
-
-    # rimozione ombre
-    _, fg_mask = cv2.threshold(
-        fg_mask,
-        200,
-        255,
-        cv2.THRESH_BINARY
-    )
-
-    # =========================
-    # RAW FOREGROUND DEBUG
-    # =========================
-
-    fg_mask_raw = fg_mask.copy()
-
-    # =========================
-    # MORPHOLOGY
-    # =========================
-
-    fg_mask = cv2.morphologyEx(
-        fg_mask,
-        cv2.MORPH_OPEN,
-        kernel_open
-    )
-
-    fg_mask = cv2.morphologyEx(
-        fg_mask,
-        cv2.MORPH_CLOSE,
-        kernel_close
-    )
 
-    # =========================
-    # CONNECTED COMPONENTS
-    # =========================
+def setup_windows(show_color_debug: bool) -> None:
+    window_names = ["Original", "Detections", "Foreground RAW", "Foreground FINAL"]
+    if show_color_debug:
+        window_names.append("Color Debug")
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask)
+    for name in window_names:
+        cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(name, 800, 450)
 
-    clean_mask = np.zeros_like(fg_mask)
 
-    for i in range(1, num_labels):
+def main() -> None:
+    config = DetectionConfig()
+    color_filter = ColorFilter(ColorFilterConfig())
+    pipeline = DetectionPipeline(config, color_filter)
+    tracker = Tracker()
 
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
+    cap = cv2.VideoCapture(config.video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Errore apertura video: {config.video_path}")
 
-        # aspect ratio umano
-        aspect_ratio = h / (w + 1e-5)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
 
-        # filtri geometrici
-        if area < 800:
-            continue
+    ensure_output_dir(config.output_path)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    is_color = not config.output_mask_only
+    writer = cv2.VideoWriter(config.output_path, fourcc, fps, (width, height), is_color)
 
-        if aspect_ratio < 1.0:
-            print(f"Scartato componente {i} - Area: {area}, Aspect Ratio: {aspect_ratio:.2f}")
-            continue
+    if config.show_debug:
+        setup_windows(config.show_color_debug)
 
-        component_mask = (labels == i).astype(np.uint8) * 255
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        # mantiene solo componenti che intersecano ROI
-        overlap = cv2.bitwise_and(component_mask, roi_mask)
+            detections = pipeline.process_frame(frame)
+            tracked_objects = tracker.update(detections)
 
-        if cv2.countNonZero(overlap) == 0:
-            continue
+            if config.show_debug:
+                detection_frame = draw_detections(frame, tracked_objects, pipeline.roi_points)
+                cv2.imshow("Original", frame)
+                cv2.imshow("Detections", detection_frame)
+                cv2.imshow("Foreground RAW", pipeline.debug_data.fg_mask_raw)
+                cv2.imshow("Foreground FINAL", pipeline.debug_data.fg_mask_final)
 
-        clean_mask[labels == i] = 255
+                if config.show_color_debug and pipeline.debug_data.color_debug is not None:
+                    cv2.imshow("Color Debug", pipeline.debug_data.color_debug)
 
-    # =========================
-    # FINAL FOREGROUND MASK
-    # =========================
+                if cv2.waitKey(30) == 27:
+                    break
 
-    fg_mask_final = clean_mask
+            frame_to_save = pipeline.debug_data.fg_mask_final
+            if not config.output_mask_only:
+                frame_to_save = draw_detections(frame, tracked_objects, pipeline.roi_points)
+            writer.write(frame_to_save)
+    finally:
+        cap.release()
+        writer.release()
+        cv2.destroyAllWindows()
 
-    # =========================
-    # BOUNDING BOXES
-    # =========================
+    print(f"Output salvato in: {config.output_path}")
 
-    bbox_frame = draw_bounding_boxes(
-        frame_roi_visual,
-        fg_mask_final
-    )
 
-    # =========================
-    # VISUALIZATION
-    # =========================
-
-    cv2.imshow("Original", frame)
-
-    cv2.imshow(
-        "Bounding Boxes",
-        bbox_frame
-    )
-
-    cv2.imshow(
-        "Foreground RAW",
-        fg_mask_raw
-    )
-
-    cv2.imshow(
-        "Foreground FINAL",
-        fg_mask_final
-    )
-
-    # =========================
-    # SAVE OUTPUT
-    # =========================
-
-    writer.write(fg_mask_final)
-
-    # ESC per uscire
-    if cv2.waitKey(30) == 27:
-        break
-
-    frame_id += 1
-
-# =========================
-# CLEANUP
-# =========================
-
-cap.release()
-writer.release()
-
-cv2.destroyAllWindows()
-
-print(f"Output salvato in: {OUTPUT_PATH}")
+if __name__ == "__main__":
+    main()
