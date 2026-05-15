@@ -1,0 +1,503 @@
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from yolo_ball_detection import BallDetection, BallDetectionConfig, YoloBallDetectionPipeline
+
+
+@dataclass
+class TrackedBall:
+    center: Tuple[float, float]
+    source: str
+    missed_frames: int
+    detection: Optional[BallDetection] = None
+
+
+@dataclass
+class BallTrackingConfig:
+    video_path: str = "./dataset/videos/frontal_out13.mp4"
+    output_path: str = "./tmp_output/output_ball_tracking.mp4"
+    fps: float = 25.0
+    min_detection_score: float = 0.25 # threshold on YOLO confidence score for considering detections in tracking
+    min_orange_ratio: float = 0.25 
+    orange_lower: Tuple[int, int, int] = (5, 50, 50)
+    orange_upper: Tuple[int, int, int] = (25, 255, 255)
+    black_lower: Tuple[int, int, int] = (0, 0, 0)
+    black_upper: Tuple[int, int, int] = (180, 255, 65)
+    max_match_distance: float = 400.0
+    bootstrap_max_distance: float = 200.0
+    strict_match_distance: float = 120.0
+    max_match_distance_growth: float = 35.0
+    distance_weight: float = 0.60
+    score_weight: float = 0.20
+    color_weight: float = 0.15
+    max_missed_frames: int = 10
+    process_noise_scale: float = 2.0
+    measurement_noise_scale: float = 0.1
+    error_covariance_scale: float = 100.0
+    show_debug: bool = True
+    window_name: str = "2D Ball Tracking"
+    window_size: Tuple[int, int] = (800, 450)
+    detection_config: BallDetectionConfig = field(
+        default_factory=lambda: BallDetectionConfig(show_debug=False)
+    )
+
+
+class BallKalmanTracker:
+    def __init__(self, config: BallTrackingConfig):
+        self.config = config
+        self.dt = 1.0 / config.fps
+        self.kalman = cv2.KalmanFilter(6, 2)
+        self._setup_matrices()
+        self.is_active = False
+        self.missed_frames = 0
+        self.last_prediction: Optional[Tuple[float, float]] = None
+
+    def _setup_matrices(self) -> None:
+        dt = self.dt
+        dt2 = 0.5 * dt * dt
+
+        self.kalman.transitionMatrix = np.array(
+            [
+                [1, 0, dt, 0, dt2, 0],
+                [0, 1, 0, dt, 0, dt2],
+                [0, 0, 1, 0, dt, 0],
+                [0, 0, 0, 1, 0, dt],
+                [0, 0, 0, 0, 1, 0],
+                [0, 0, 0, 0, 0, 1],
+            ],
+            dtype=np.float32,
+        )
+        self.kalman.measurementMatrix = np.array(
+            [
+                [1, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0],
+            ],
+            dtype=np.float32,
+        )
+        self.kalman.processNoiseCov = np.diag(
+            [1.0, 1.0, 8.0, 8.0, 25.0, 25.0]
+        ).astype(np.float32) * self.config.process_noise_scale
+        self.kalman.measurementNoiseCov = np.eye(2, dtype=np.float32) * self.config.measurement_noise_scale
+        self.kalman.errorCovPost = np.eye(6, dtype=np.float32) * self.config.error_covariance_scale
+
+    def initialize(
+        self,
+        detection: BallDetection,
+        velocity: Optional[Tuple[float, float]] = None,
+    ) -> None:
+        center_x, center_y = self._detection_center(detection)
+        velocity_x, velocity_y = velocity if velocity is not None else (0.0, 0.0)
+        self.kalman.statePost = np.array(
+            [[center_x], [center_y], [velocity_x], [velocity_y], [0.0], [0.0]],
+            dtype=np.float32,
+        )
+        self.kalman.statePre = self.kalman.statePost.copy()
+        self.is_active = True
+        self.missed_frames = 0
+        self.last_prediction = (center_x, center_y)
+
+    def predict(self) -> Optional[Tuple[float, float]]:
+        if not self.is_active:
+            return None
+
+        prediction = self.kalman.predict()
+        center = (float(prediction[0, 0]), float(prediction[1, 0]))
+        self.last_prediction = center
+        return center
+
+    def correct(self, detection: BallDetection) -> Tuple[float, float]:
+        center_x, center_y = self._detection_center(detection)
+        measurement = np.array([[center_x], [center_y]], dtype=np.float32)
+        corrected = self.kalman.correct(measurement)
+        self.missed_frames = 0
+        self.last_prediction = (float(corrected[0, 0]), float(corrected[1, 0]))
+        return self.last_prediction
+
+    def mark_missed(self) -> None:
+        if not self.is_active:
+            return
+        self.missed_frames += 1
+        if self.missed_frames >= self.config.max_missed_frames:
+            self.reset()
+
+    def reset(self) -> None:
+        self.is_active = False
+        self.missed_frames = 0
+        self.last_prediction = None
+        self.kalman = cv2.KalmanFilter(6, 2)
+        self._setup_matrices()
+
+    @staticmethod
+    def _detection_center(detection: BallDetection) -> Tuple[float, float]:
+        center_x = (detection.x1 + detection.x2) / 2.0
+        center_y = (detection.y1 + detection.y2) / 2.0
+        return center_x, center_y
+
+
+class BallTrackingPipeline:
+    def __init__(self, config: BallTrackingConfig):
+        self.config = config
+        self.detector = YoloBallDetectionPipeline(config.detection_config)
+        self.tracker = BallKalmanTracker(config)
+        self.bootstrap_detection: Optional[BallDetection] = None
+
+    def process_frame(self, frame: np.ndarray) -> Tuple[np.ndarray, List[BallDetection], Optional[TrackedBall]]:
+        detections = self._filter_by_score(self.detector.detect_bboxes(frame))
+        tracked_ball = self.track_ball(frame, detections)
+        annotated_frame = frame.copy()
+
+        self._draw_detections(annotated_frame, detections, tracked_ball)
+        self._draw_tracker_state(annotated_frame, tracked_ball)
+
+        return annotated_frame, detections, tracked_ball
+
+    def _filter_by_score(self, detections: List[BallDetection]) -> List[BallDetection]:
+        return [
+            detection
+            for detection in detections
+            if detection.score >= self.config.min_detection_score
+        ]
+
+    def _filter_by_color(
+        self,
+        frame: np.ndarray,
+        detections: List[BallDetection],
+    ) -> List[BallDetection]:
+        return [
+            detection
+            for detection in detections
+            if self._compute_orange_ratio(frame, detection) >= self.config.min_orange_ratio
+        ]
+
+    def _compute_orange_ratio(self, frame: np.ndarray, detection: BallDetection) -> float:
+        roi = self._extract_roi(frame, detection)
+        if roi.size == 0:
+            return 0.0
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        roi_area = float(roi.shape[0] * roi.shape[1])
+        if roi_area <= 0.0:
+            return 0.0
+
+        mean_value = float(hsv[:, :, 2].mean())
+        if mean_value > 220.0:
+            return 0.0
+
+        mask_orange = cv2.inRange(hsv, self.config.orange_lower, self.config.orange_upper)
+        mask_black = cv2.inRange(hsv, self.config.black_lower, self.config.black_upper)
+        ball_pattern_mask = cv2.bitwise_or(mask_orange, mask_black)
+
+        orange_ratio = float(cv2.countNonZero(mask_orange)) / roi_area
+        black_ratio = float(cv2.countNonZero(mask_black)) / roi_area
+        pattern_ratio = float(cv2.countNonZero(ball_pattern_mask)) / roi_area
+
+        # Monochromatic or near-monochromatic regions are likely shoes, skin, or reflections.
+        if orange_ratio < 0.05 or black_ratio < 0.01:
+            return 0.0
+
+        orange_to_black_ratio = orange_ratio / max(black_ratio, 1e-6)
+        if orange_to_black_ratio > 12.0:
+            return 0.0
+
+        if pattern_ratio < self.config.min_orange_ratio:
+            return 0.0
+
+        coexistence_score = min(orange_ratio / 0.18, 1.0) * min(black_ratio / 0.04, 1.0)
+        confidence = pattern_ratio * coexistence_score
+        return float(confidence)
+
+    @staticmethod
+    def _extract_roi(frame: np.ndarray, detection: BallDetection) -> np.ndarray:
+        height, width = frame.shape[:2]
+        x1 = max(0, detection.x1)
+        y1 = max(0, detection.y1)
+        x2 = min(width, detection.x2)
+        y2 = min(height, detection.y2)
+        return frame[y1:y2, x1:x2]
+
+    def track_ball(self, frame: np.ndarray, detections: List[BallDetection]) -> Optional[TrackedBall]:
+        if not self.tracker.is_active:
+            bootstrap_detection = self._select_bootstrap_detection(frame, detections)
+            if bootstrap_detection is None:
+                self.bootstrap_detection = None
+                return None
+
+            if self.bootstrap_detection is None:
+                self.bootstrap_detection = bootstrap_detection
+                return TrackedBall(
+                    center=self._detection_center(bootstrap_detection),
+                    source="yolo_bootstrap",
+                    missed_frames=0,
+                    detection=bootstrap_detection,
+                )
+
+            bootstrap_distance = self._euclidean_distance(
+                self._detection_center(self.bootstrap_detection),
+                self._detection_center(bootstrap_detection),
+            )
+            if bootstrap_distance > self.config.bootstrap_max_distance:
+                self.bootstrap_detection = bootstrap_detection
+                return TrackedBall(
+                    center=self._detection_center(bootstrap_detection),
+                    source="yolo_bootstrap",
+                    missed_frames=0,
+                    detection=bootstrap_detection,
+                )
+
+            velocity = self._estimate_velocity(self.bootstrap_detection, bootstrap_detection)
+            self.tracker.initialize(bootstrap_detection, velocity=velocity)
+            self.bootstrap_detection = None
+            center = self.tracker.last_prediction
+            return TrackedBall(
+                center=center,
+                source="yolo_init",
+                missed_frames=0,
+                detection=bootstrap_detection,
+            )
+
+        predicted_center = self.tracker.predict()
+        matched_detection = self._find_closest_detection(frame, detections, predicted_center)
+
+        if matched_detection is not None:
+            corrected_center = self.tracker.correct(matched_detection)
+            self.bootstrap_detection = None
+            return TrackedBall(
+                center=corrected_center,
+                source="yolo_corrected",
+                missed_frames=self.tracker.missed_frames,
+                detection=matched_detection,
+            )
+
+        fallback_center = predicted_center
+        self.tracker.mark_missed()
+        if not self.tracker.is_active or fallback_center is None:
+            self.bootstrap_detection = None
+            return None
+
+        return TrackedBall(
+            center=fallback_center,
+            source="kalman_only",
+            missed_frames=self.tracker.missed_frames,
+            detection=None,
+        )
+
+    def _select_bootstrap_detection(
+        self,
+        frame: np.ndarray,
+        detections: List[BallDetection],
+    ) -> Optional[BallDetection]:
+        color_filtered = self._filter_by_color(frame, detections)
+        best_detection = self._get_best_detection(color_filtered)
+        if best_detection is not None:
+            return best_detection
+        return self._get_best_detection(detections)
+
+    def _estimate_velocity(
+        self,
+        previous_detection: BallDetection,
+        current_detection: BallDetection,
+    ) -> Tuple[float, float]:
+        previous_x, previous_y = self._detection_center(previous_detection)
+        current_x, current_y = self._detection_center(current_detection)
+        dt = max(1.0 / self.config.fps, 1e-6)
+        return (
+            (current_x - previous_x) / dt,
+            (current_y - previous_y) / dt,
+        )
+
+    def _find_closest_detection(
+        self,
+        frame: np.ndarray,
+        detections: List[BallDetection],
+        predicted_center: Optional[Tuple[float, float]],
+    ) -> Optional[BallDetection]:
+        if predicted_center is None or not detections:
+            return None
+
+        dynamic_match_distance = min(
+            self.config.max_match_distance,
+            self.config.strict_match_distance
+            + self.tracker.missed_frames * self.config.max_match_distance_growth,
+        )
+        gated_detections: List[Tuple[float, BallDetection, float]] = []
+        for detection in detections:
+            detection_center = self._detection_center(detection)
+            distance = self._euclidean_distance(predicted_center, detection_center)
+            if distance <= dynamic_match_distance:
+                orange_ratio = self._compute_orange_ratio(frame, detection)
+                gated_detections.append((distance, detection, orange_ratio))
+
+        if not gated_detections:
+            return None
+
+        ranked_detections = [
+            (self._match_score(distance, detection.score, orange_ratio, dynamic_match_distance), detection)
+            for distance, detection, orange_ratio in gated_detections
+        ]
+        best_score, best_detection = max(ranked_detections, key=lambda item: item[0])
+
+        if best_score <= 0.0:
+            return None
+
+        if self._compute_orange_ratio(frame, best_detection) < self.config.min_orange_ratio:
+            close_by_colored = [
+                (score, detection)
+                for score, detection in ranked_detections
+                if self._compute_orange_ratio(frame, detection) >= self.config.min_orange_ratio
+            ]
+            if close_by_colored:
+                return max(close_by_colored, key=lambda item: item[0])[1]
+
+        return best_detection
+
+    def _match_score(
+        self,
+        distance: float,
+        detection_score: float,
+        orange_ratio: float,
+        max_distance: float,
+    ) -> float:
+        normalized_distance = min(distance / max(max_distance, 1e-6), 1.0)
+        normalized_score = min(max(detection_score, 0.0), 1.0)
+        normalized_color = min(max(orange_ratio / max(self.config.min_orange_ratio, 1e-6), 0.0), 1.5)
+        return (
+            self.config.distance_weight * (1.0 - normalized_distance)
+            + self.config.score_weight * normalized_score
+            + self.config.color_weight * min(normalized_color, 1.0)
+        )
+
+    @staticmethod
+    def _get_best_detection(detections: List[BallDetection]) -> Optional[BallDetection]:
+        if not detections:
+            return None
+        return max(detections, key=lambda detection: detection.score)
+
+    @staticmethod
+    def _detection_center(detection: BallDetection) -> Tuple[float, float]:
+        center_x = (detection.x1 + detection.x2) / 2.0
+        center_y = (detection.y1 + detection.y2) / 2.0
+        return center_x, center_y
+
+    @staticmethod
+    def _euclidean_distance(point_a: Tuple[float, float], point_b: Tuple[float, float]) -> float:
+        return float(np.linalg.norm(np.array(point_a) - np.array(point_b)))
+
+    @staticmethod
+    def _draw_detections(
+        frame: np.ndarray,
+        detections: List[BallDetection],
+        tracked_ball: Optional[TrackedBall],
+    ) -> None:
+        tracked_detection = tracked_ball.detection if tracked_ball is not None else None
+
+        for detection in detections:
+            color = (0, 255, 0) if detection is tracked_detection else (0, 0, 255)
+            label_prefix = "Ball used" if detection is tracked_detection else "Ball"
+            cv2.rectangle(frame, (detection.x1, detection.y1), (detection.x2, detection.y2), color, 2)
+            cv2.putText(
+                frame,
+                f"{label_prefix} {detection.score:.2f}",
+                (detection.x1, max(20, detection.y1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                color,
+                2,
+            )
+
+    @staticmethod
+    def _draw_tracker_state(frame: np.ndarray, tracked_ball: Optional[TrackedBall]) -> None:
+        if tracked_ball is None:
+            cv2.putText(
+                frame,
+                "Tracker inactive",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (0, 0, 255),
+                2,
+            )
+            return
+
+        center_x, center_y = tracked_ball.center
+        color = (255, 255, 0) if tracked_ball.source == "kalman_only" else (0, 255, 255)
+        cv2.circle(frame, (int(center_x), int(center_y)), 8, color, -1)
+        cv2.putText(
+            frame,
+            f"{tracked_ball.source} | missed:{tracked_ball.missed_frames}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            color,
+            2,
+        )
+
+
+def ensure_output_dir(path_str: str) -> None:
+    Path(path_str).parent.mkdir(parents=True, exist_ok=True)
+
+
+def setup_window(window_name: str, window_size: Tuple[int, int]) -> None:
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(window_name, *window_size)
+
+
+def main() -> None:
+    config = BallTrackingConfig()
+
+    cap = cv2.VideoCapture(config.video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Errore apertura video: {config.video_path}")
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or config.fps
+    config.fps = fps
+    pipeline = BallTrackingPipeline(config)
+
+    ensure_output_dir(config.output_path)
+    writer = cv2.VideoWriter(
+        config.output_path,
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+
+    if config.show_debug:
+        setup_window(config.window_name, config.window_size)
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            annotated_frame, detections, tracked_ball = pipeline.process_frame(frame)
+            writer.write(annotated_frame)
+
+            if tracked_ball is not None:
+                print(
+                    f"Detections: {len(detections)} | "
+                    f"Source: {tracked_ball.source} | "
+                    f"Missed: {tracked_ball.missed_frames}"
+                )
+            else:
+                print(f"Detections: {len(detections)} | Tracker inactive")
+
+            if config.show_debug:
+                cv2.imshow(config.window_name, annotated_frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+    finally:
+        cap.release()
+        writer.release()
+        cv2.destroyAllWindows()
+
+    print(f"Output salvato in: {config.output_path}")
+
+
+if __name__ == "__main__":
+    main()

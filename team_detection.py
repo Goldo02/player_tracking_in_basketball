@@ -60,7 +60,7 @@ class ColorFilterConfig:
 
 
 @dataclass
-class DetectionConfig:
+class TeamDetectionConfig:
     video_path: str = "./dataset/videos/frontal_out13.mp4"
     output_path: str = "./tmp_output/output_mask.mp4"
     min_area: int = 800
@@ -71,7 +71,7 @@ class DetectionConfig:
     steady_learning_rate: float = 0.001
     binary_threshold: int = 200
     open_kernel_size: Tuple[int, int] = (3, 3)
-    close_kernel_size: Tuple[int, int] = (11, 11)
+    close_kernel_size: Tuple[int, int] = (3, 12)
     roi_points: Tuple[Tuple[int, int], ...] = (
         (0, 1295),
         (0, 1678),
@@ -81,7 +81,7 @@ class DetectionConfig:
         (600, 960),
     )
     show_debug: bool = True
-    show_color_debug: bool = True
+    show_color_debug: bool = False
     output_mask_only: bool = True
 
 
@@ -266,8 +266,8 @@ class ColorFilter:
         return cv2.resize(image, (new_width, target_height), interpolation=cv2.INTER_NEAREST)
 
 
-class DetectionPipeline:
-    def __init__(self, config: DetectionConfig, color_filter: ColorFilter):
+class TeamDetectionPipeline:
+    def __init__(self, config: TeamDetectionConfig, color_filter: ColorFilter):
         self.config = config
         self.color_filter = color_filter
         self.frame_id = 0
@@ -278,7 +278,7 @@ class DetectionPipeline:
             detectShadows=True,
         )
         self.kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, config.open_kernel_size)
-        self.kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, config.close_kernel_size)
+        self.kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, config.close_kernel_size)
         self.roi_points = np.array(config.roi_points, dtype=np.int32)
 
     def process_frame(self, frame: np.ndarray) -> List[BBox]:
@@ -361,11 +361,6 @@ class DetectionPipeline:
         return BBox(x=x, y=y, w=w, h=h, area=area, aspect_ratio=aspect_ratio)
 
 
-class Tracker:
-    def update(self, detections: List[BBox]) -> List[BBox]:
-        return detections
-
-
 def draw_detections(frame: np.ndarray, detections: List[BBox], roi_points: np.ndarray) -> np.ndarray:
     overlay = frame.copy()
     cv2.polylines(overlay, [roi_points], True, (0, 255, 0), 3)
@@ -404,10 +399,9 @@ def setup_windows(show_color_debug: bool) -> None:
 
 
 def main() -> None:
-    config = DetectionConfig()
+    config = TeamDetectionConfig()
     color_filter = ColorFilter(ColorFilterConfig())
-    pipeline = DetectionPipeline(config, color_filter)
-    tracker = Tracker()
+    pipeline = TeamDetectionPipeline(config, color_filter)
 
     cap = cv2.VideoCapture(config.video_path)
     if not cap.isOpened():
@@ -432,10 +426,9 @@ def main() -> None:
                 break
 
             detections = pipeline.process_frame(frame)
-            tracked_objects = tracker.update(detections)
 
             if config.show_debug:
-                detection_frame = draw_detections(frame, tracked_objects, pipeline.roi_points)
+                detection_frame = draw_detections(frame, detections, pipeline.roi_points)
                 cv2.imshow("Original", frame)
                 cv2.imshow("Detections", detection_frame)
                 cv2.imshow("Foreground RAW", pipeline.debug_data.fg_mask_raw)
@@ -449,7 +442,7 @@ def main() -> None:
 
             frame_to_save = pipeline.debug_data.fg_mask_final
             if not config.output_mask_only:
-                frame_to_save = draw_detections(frame, tracked_objects, pipeline.roi_points)
+                frame_to_save = draw_detections(frame, detections, pipeline.roi_points)
             writer.write(frame_to_save)
     finally:
         cap.release()
