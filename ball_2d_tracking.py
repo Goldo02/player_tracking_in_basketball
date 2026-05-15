@@ -14,20 +14,20 @@ class TrackedBall:
     source: str
     missed_frames: int
     detection: Optional[BallDetection] = None
+    predicted_center: Optional[Tuple[float, float]] = None
+    search_radius: float = 0.0
+    candidate_distances: List[Tuple[BallDetection, float]] = field(default_factory=list)
 
 
 @dataclass
 class BallTrackingConfig:
     video_path: str = "./dataset/videos/frontal_out13.mp4"
     output_path: str = "./tmp_output/output_ball_tracking.mp4"
-    fps: float = 25.0
-    min_detection_score: float = 0.35 # threshold on YOLO confidence score for considering detections in tracking
-    max_match_distance: float = 400.0
-    bootstrap_max_distance: float = 50.0
-    strict_match_distance: float = 80.0
-    max_match_distance_growth: float = 15.0
-    distance_weight: float = 0.65
-    score_weight: float = 0.35
+    fps: float = 30.0
+    min_detection_score: float = 0.25 # threshold on YOLO confidence score for considering detections in tracking
+    match_distance: float = 40.0
+    match_distance_growth: float = 55.0
+    bootstrap_max_distance: float = 20.0
     max_missed_frames: int = 8
     process_noise_scale: float = 2.0
     measurement_noise_scale: float = 0.2
@@ -170,6 +170,8 @@ class BallTrackingPipeline:
                     source="yolo_bootstrap",
                     missed_frames=0,
                     detection=bootstrap_detection,
+                    predicted_center=self._detection_center(bootstrap_detection),
+                    search_radius=self.config.match_distance,
                 )
 
             bootstrap_distance = self._euclidean_distance(
@@ -183,6 +185,8 @@ class BallTrackingPipeline:
                     source="yolo_bootstrap",
                     missed_frames=0,
                     detection=bootstrap_detection,
+                    predicted_center=self._detection_center(bootstrap_detection),
+                    search_radius=self.config.match_distance,
                 )
 
             velocity = self._estimate_velocity(self.bootstrap_detection, bootstrap_detection)
@@ -194,10 +198,17 @@ class BallTrackingPipeline:
                 source="yolo_init",
                 missed_frames=0,
                 detection=bootstrap_detection,
+                predicted_center=center,
+                search_radius=self._current_search_radius(),
             )
 
         predicted_center = self.tracker.predict()
-        matched_detection = self._find_closest_detection(frame, detections, predicted_center)
+        search_radius = self._current_search_radius()
+        matched_detection, candidate_distances = self._find_closest_detection(
+            detections,
+            predicted_center,
+            search_radius,
+        )
 
         if matched_detection is not None:
             corrected_center = self.tracker.correct(matched_detection)
@@ -207,6 +218,9 @@ class BallTrackingPipeline:
                 source="yolo_corrected",
                 missed_frames=self.tracker.missed_frames,
                 detection=matched_detection,
+                predicted_center=predicted_center,
+                search_radius=search_radius,
+                candidate_distances=candidate_distances,
             )
 
         fallback_center = predicted_center
@@ -220,6 +234,14 @@ class BallTrackingPipeline:
             source="kalman_only",
             missed_frames=self.tracker.missed_frames,
             detection=None,
+            predicted_center=predicted_center,
+            search_radius=search_radius,
+            candidate_distances=candidate_distances,
+        )
+
+    def _current_search_radius(self) -> float:
+        return self.config.match_distance + (
+            self.tracker.missed_frames * self.config.match_distance_growth
         )
 
     def _select_bootstrap_detection(
@@ -244,18 +266,13 @@ class BallTrackingPipeline:
 
     def _find_closest_detection(
         self,
-        frame: np.ndarray,
         detections: List[BallDetection],
         predicted_center: Optional[Tuple[float, float]],
-    ) -> Optional[BallDetection]:
+        dynamic_match_distance: float,
+    ) -> Tuple[Optional[BallDetection], List[Tuple[BallDetection, float]]]:
         if predicted_center is None or not detections:
-            return None
+            return None, []
 
-        dynamic_match_distance = min(
-            self.config.max_match_distance,
-            self.config.strict_match_distance
-            + self.tracker.missed_frames * self.config.max_match_distance_growth,
-        )
         gated_detections: List[Tuple[float, BallDetection]] = []
         for detection in detections:
             detection_center = self._detection_center(detection)
@@ -264,31 +281,18 @@ class BallTrackingPipeline:
                 gated_detections.append((distance, detection))
 
         if not gated_detections:
-            return None
+            return None, []
 
-        ranked_detections = [
-            (self._match_score(distance, detection.score, dynamic_match_distance), detection)
+        candidate_distances = [
+            (detection, distance)
             for distance, detection in gated_detections
         ]
-        best_score, best_detection = max(ranked_detections, key=lambda item: item[0])
+        best_distance, best_detection = min(gated_detections, key=lambda item: item[0])
 
-        if best_score <= 0.0:
-            return None
+        if best_distance > dynamic_match_distance:
+            return None, candidate_distances
 
-        return best_detection
-
-    def _match_score(
-        self,
-        distance: float,
-        detection_score: float,
-        max_distance: float,
-    ) -> float:
-        normalized_distance = min(distance / max(max_distance, 1e-6), 1.0)
-        normalized_score = min(max(detection_score, 0.0), 1.0)
-        return (
-            self.config.distance_weight * (1.0 - normalized_distance)
-            + self.config.score_weight * normalized_score
-        )
+        return best_detection, candidate_distances
 
     @staticmethod
     def _get_best_detection(detections: List[BallDetection]) -> Optional[BallDetection]:
@@ -313,6 +317,11 @@ class BallTrackingPipeline:
         tracked_ball: Optional[TrackedBall],
     ) -> None:
         tracked_detection = tracked_ball.detection if tracked_ball is not None else None
+        candidate_distance_map = {}
+        if tracked_ball is not None:
+            candidate_distance_map = {
+                id(detection): distance for detection, distance in tracked_ball.candidate_distances
+            }
 
         for detection in detections:
             color = (0, 255, 0) if detection is tracked_detection else (0, 0, 255)
@@ -327,6 +336,17 @@ class BallTrackingPipeline:
                 color,
                 2,
             )
+            candidate_distance = candidate_distance_map.get(id(detection))
+            if candidate_distance is not None:
+                cv2.putText(
+                    frame,
+                    f"dist {candidate_distance:.1f}",
+                    (detection.x1, detection.y1 + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (255, 255, 0),
+                    2,
+                )
 
     @staticmethod
     def _draw_tracker_state(frame: np.ndarray, tracked_ball: Optional[TrackedBall]) -> None:
@@ -344,6 +364,15 @@ class BallTrackingPipeline:
 
         center_x, center_y = tracked_ball.center
         color = (255, 255, 0) if tracked_ball.source == "kalman_only" else (0, 255, 255)
+        if tracked_ball.predicted_center is not None and tracked_ball.search_radius > 0.0:
+            predicted_x, predicted_y = tracked_ball.predicted_center
+            cv2.circle(
+                frame,
+                (int(predicted_x), int(predicted_y)),
+                int(tracked_ball.search_radius),
+                (0, 255, 255),
+                1,
+            )
         cv2.circle(frame, (int(center_x), int(center_y)), 8, color, -1)
         cv2.putText(
             frame,
@@ -352,6 +381,15 @@ class BallTrackingPipeline:
             cv2.FONT_HERSHEY_SIMPLEX,
             0.8,
             color,
+            2,
+        )
+        cv2.putText(
+            frame,
+            f"Search Radius: {tracked_ball.search_radius:.1f}",
+            (20, 70),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
             2,
         )
 
