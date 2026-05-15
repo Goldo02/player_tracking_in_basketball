@@ -21,22 +21,16 @@ class BallTrackingConfig:
     video_path: str = "./dataset/videos/frontal_out13.mp4"
     output_path: str = "./tmp_output/output_ball_tracking.mp4"
     fps: float = 25.0
-    min_detection_score: float = 0.25 # threshold on YOLO confidence score for considering detections in tracking
-    min_orange_ratio: float = 0.25 
-    orange_lower: Tuple[int, int, int] = (5, 50, 50)
-    orange_upper: Tuple[int, int, int] = (25, 255, 255)
-    black_lower: Tuple[int, int, int] = (0, 0, 0)
-    black_upper: Tuple[int, int, int] = (180, 255, 65)
+    min_detection_score: float = 0.35 # threshold on YOLO confidence score for considering detections in tracking
     max_match_distance: float = 400.0
-    bootstrap_max_distance: float = 200.0
-    strict_match_distance: float = 120.0
-    max_match_distance_growth: float = 35.0
-    distance_weight: float = 0.60
-    score_weight: float = 0.20
-    color_weight: float = 0.15
-    max_missed_frames: int = 10
+    bootstrap_max_distance: float = 50.0
+    strict_match_distance: float = 80.0
+    max_match_distance_growth: float = 15.0
+    distance_weight: float = 0.65
+    score_weight: float = 0.35
+    max_missed_frames: int = 8
     process_noise_scale: float = 2.0
-    measurement_noise_scale: float = 0.1
+    measurement_noise_scale: float = 0.2
     error_covariance_scale: float = 100.0
     show_debug: bool = True
     window_name: str = "2D Ball Tracking"
@@ -162,63 +156,6 @@ class BallTrackingPipeline:
             if detection.score >= self.config.min_detection_score
         ]
 
-    def _filter_by_color(
-        self,
-        frame: np.ndarray,
-        detections: List[BallDetection],
-    ) -> List[BallDetection]:
-        return [
-            detection
-            for detection in detections
-            if self._compute_orange_ratio(frame, detection) >= self.config.min_orange_ratio
-        ]
-
-    def _compute_orange_ratio(self, frame: np.ndarray, detection: BallDetection) -> float:
-        roi = self._extract_roi(frame, detection)
-        if roi.size == 0:
-            return 0.0
-
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        roi_area = float(roi.shape[0] * roi.shape[1])
-        if roi_area <= 0.0:
-            return 0.0
-
-        mean_value = float(hsv[:, :, 2].mean())
-        if mean_value > 220.0:
-            return 0.0
-
-        mask_orange = cv2.inRange(hsv, self.config.orange_lower, self.config.orange_upper)
-        mask_black = cv2.inRange(hsv, self.config.black_lower, self.config.black_upper)
-        ball_pattern_mask = cv2.bitwise_or(mask_orange, mask_black)
-
-        orange_ratio = float(cv2.countNonZero(mask_orange)) / roi_area
-        black_ratio = float(cv2.countNonZero(mask_black)) / roi_area
-        pattern_ratio = float(cv2.countNonZero(ball_pattern_mask)) / roi_area
-
-        # Monochromatic or near-monochromatic regions are likely shoes, skin, or reflections.
-        if orange_ratio < 0.05 or black_ratio < 0.01:
-            return 0.0
-
-        orange_to_black_ratio = orange_ratio / max(black_ratio, 1e-6)
-        if orange_to_black_ratio > 12.0:
-            return 0.0
-
-        if pattern_ratio < self.config.min_orange_ratio:
-            return 0.0
-
-        coexistence_score = min(orange_ratio / 0.18, 1.0) * min(black_ratio / 0.04, 1.0)
-        confidence = pattern_ratio * coexistence_score
-        return float(confidence)
-
-    @staticmethod
-    def _extract_roi(frame: np.ndarray, detection: BallDetection) -> np.ndarray:
-        height, width = frame.shape[:2]
-        x1 = max(0, detection.x1)
-        y1 = max(0, detection.y1)
-        x2 = min(width, detection.x2)
-        y2 = min(height, detection.y2)
-        return frame[y1:y2, x1:x2]
-
     def track_ball(self, frame: np.ndarray, detections: List[BallDetection]) -> Optional[TrackedBall]:
         if not self.tracker.is_active:
             bootstrap_detection = self._select_bootstrap_detection(frame, detections)
@@ -290,10 +227,6 @@ class BallTrackingPipeline:
         frame: np.ndarray,
         detections: List[BallDetection],
     ) -> Optional[BallDetection]:
-        color_filtered = self._filter_by_color(frame, detections)
-        best_detection = self._get_best_detection(color_filtered)
-        if best_detection is not None:
-            return best_detection
         return self._get_best_detection(detections)
 
     def _estimate_velocity(
@@ -323,34 +256,24 @@ class BallTrackingPipeline:
             self.config.strict_match_distance
             + self.tracker.missed_frames * self.config.max_match_distance_growth,
         )
-        gated_detections: List[Tuple[float, BallDetection, float]] = []
+        gated_detections: List[Tuple[float, BallDetection]] = []
         for detection in detections:
             detection_center = self._detection_center(detection)
             distance = self._euclidean_distance(predicted_center, detection_center)
             if distance <= dynamic_match_distance:
-                orange_ratio = self._compute_orange_ratio(frame, detection)
-                gated_detections.append((distance, detection, orange_ratio))
+                gated_detections.append((distance, detection))
 
         if not gated_detections:
             return None
 
         ranked_detections = [
-            (self._match_score(distance, detection.score, orange_ratio, dynamic_match_distance), detection)
-            for distance, detection, orange_ratio in gated_detections
+            (self._match_score(distance, detection.score, dynamic_match_distance), detection)
+            for distance, detection in gated_detections
         ]
         best_score, best_detection = max(ranked_detections, key=lambda item: item[0])
 
         if best_score <= 0.0:
             return None
-
-        if self._compute_orange_ratio(frame, best_detection) < self.config.min_orange_ratio:
-            close_by_colored = [
-                (score, detection)
-                for score, detection in ranked_detections
-                if self._compute_orange_ratio(frame, detection) >= self.config.min_orange_ratio
-            ]
-            if close_by_colored:
-                return max(close_by_colored, key=lambda item: item[0])[1]
 
         return best_detection
 
@@ -358,16 +281,13 @@ class BallTrackingPipeline:
         self,
         distance: float,
         detection_score: float,
-        orange_ratio: float,
         max_distance: float,
     ) -> float:
         normalized_distance = min(distance / max(max_distance, 1e-6), 1.0)
         normalized_score = min(max(detection_score, 0.0), 1.0)
-        normalized_color = min(max(orange_ratio / max(self.config.min_orange_ratio, 1e-6), 0.0), 1.5)
         return (
             self.config.distance_weight * (1.0 - normalized_distance)
             + self.config.score_weight * normalized_score
-            + self.config.color_weight * min(normalized_color, 1.0)
         )
 
     @staticmethod
