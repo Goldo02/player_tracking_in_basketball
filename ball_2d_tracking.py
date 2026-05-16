@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -21,23 +21,82 @@ class TrackedBall:
 
 @dataclass
 class BallTrackingConfig:
+    camera_name: str = "frontal"
     video_path: str = "./dataset/videos/frontal_out13.mp4"
     output_path: str = "./tmp_output/output_ball_tracking.mp4"
-    fps: float = 30.0
+    fps: float = 25.0
     min_detection_score: float = 0.30 # threshold on YOLO confidence score for considering detections in tracking
     match_distance: float = 50.0
-    match_distance_growth: float = 60.0
+    match_distance_growth: float = 65.0
+    max_search_radius: float = 400.0
     bootstrap_max_distance: float = 20.0
     max_missed_frames: int = 8
     process_noise_scale: float = 2.0
     measurement_noise_scale: float = 0.2
     error_covariance_scale: float = 100.0
-    show_debug: bool = False
+    show_debug: bool = True
     window_name: str = "2D Ball Tracking"
     window_size: Tuple[int, int] = (800, 450)
     detection_config: BallDetectionConfig = field(
         default_factory=lambda: BallDetectionConfig(show_debug=False)
     )
+
+    @classmethod
+    def for_camera(cls, camera_name: str) -> "BallTrackingConfig":
+        camera_presets: Dict[str, Dict[str, object]] = {
+            "frontal": {
+                "camera_name": "frontal",
+                "video_path": "./dataset/videos/frontal_out13.mp4",
+                "output_path": "./tmp_output/output_ball_tracking_frontal.mp4",
+                "show_debug": True,
+                "min_detection_score": 0.30,
+                "match_distance": 50.0,
+                "match_distance_growth": 65.0,
+                "max_search_radius": 400.0,
+                "bootstrap_max_distance": 20.0,
+                "max_missed_frames": 8,
+                "process_noise_scale": 2.0,
+                "measurement_noise_scale": 0.2,
+                "error_covariance_scale": 100.0,
+            },
+            "left": {
+                "camera_name": "left",
+                "video_path": "./dataset/videos/left_out4.mp4",
+                "output_path": "./tmp_output/output_ball_tracking_left.mp4",
+                "show_debug": True,
+                "min_detection_score": 0.28,
+                "match_distance": 65.0,
+                "match_distance_growth": 75.0,
+                "max_search_radius": 450.0,
+                "bootstrap_max_distance": 28.0,
+                "max_missed_frames": 10,
+                "process_noise_scale": 2.5,
+                "measurement_noise_scale": 0.25,
+                "error_covariance_scale": 120.0,
+            },
+            "right": {
+                "camera_name": "right",
+                "video_path": "./dataset/videos/right_out2.mp4",
+                "output_path": "./tmp_output/output_ball_tracking_right.mp4",
+                "show_debug": True,
+                "min_detection_score": 0.28,
+                "match_distance": 65.0,
+                "match_distance_growth": 75.0,
+                "max_search_radius": 450.0,
+                "bootstrap_max_distance": 28.0,
+                "max_missed_frames": 10,
+                "process_noise_scale": 2.5,
+                "measurement_noise_scale": 0.25,
+                "error_covariance_scale": 120.0,
+            },
+        }
+        if camera_name not in camera_presets:
+            supported = ", ".join(sorted(camera_presets))
+            raise ValueError(f"Telecamera non supportata: {camera_name}. Usa una tra: {supported}")
+
+        config = cls(**camera_presets[camera_name])
+        config.detection_config.video_path = config.video_path
+        return config
 
 
 class BallKalmanTracker:
@@ -110,6 +169,12 @@ class BallKalmanTracker:
         self.missed_frames = 0
         self.last_prediction = (float(corrected[0, 0]), float(corrected[1, 0]))
         return self.last_prediction
+
+    def current_velocity(self) -> Optional[np.ndarray]:
+        if not self.is_active:
+            return None
+        state = self.kalman.statePre
+        return np.array([float(state[2, 0]), float(state[3, 0])], dtype=np.float32)
 
     def mark_missed(self) -> None:
         if not self.is_active:
@@ -240,9 +305,11 @@ class BallTrackingPipeline:
         )
 
     def _current_search_radius(self) -> float:
-        return self.config.match_distance + (
-            self.tracker.missed_frames * self.config.match_distance_growth
+        radius = (
+            self.config.match_distance
+            + self.tracker.missed_frames * self.config.match_distance_growth
         )
+        return min(radius, self.config.max_search_radius)
 
     def _select_bootstrap_detection(
         self,
@@ -403,8 +470,9 @@ def setup_window(window_name: str, window_size: Tuple[int, int]) -> None:
     cv2.resizeWindow(window_name, *window_size)
 
 
-def main() -> None:
-    config = BallTrackingConfig()
+def build_camera_runtime(camera_name: str) -> Dict[str, object]:
+    config = BallTrackingConfig.for_camera(camera_name)
+    config.window_name = f"2D Ball Tracking - {camera_name}"
 
     cap = cv2.VideoCapture(config.video_path)
     if not cap.isOpened():
@@ -427,31 +495,64 @@ def main() -> None:
     if config.show_debug:
         setup_window(config.window_name, config.window_size)
 
+    return {
+        "camera_name": camera_name,
+        "config": config,
+        "cap": cap,
+        "pipeline": pipeline,
+        "writer": writer,
+    }
+
+
+def main() -> None:
+    camera_runtimes = [
+        build_camera_runtime(camera_name)
+        for camera_name in ("frontal", "left", "right")
+    ]
+
     try:
         while True:
-            ret, frame = cap.read()
-            if not ret:
+            active_cameras = 0
+
+            for runtime in camera_runtimes:
+                camera_name = runtime["camera_name"]
+                config = runtime["config"]
+                cap = runtime["cap"]
+                pipeline = runtime["pipeline"]
+                writer = runtime["writer"]
+
+                ret, frame = cap.read()
+                if not ret:
+                    continue
+
+                active_cameras += 1
+                annotated_frame, detections, tracked_ball = pipeline.process_frame(frame)
+                writer.write(annotated_frame)
+
+                if tracked_ball is not None:
+                    print(
+                        f"[{camera_name}] "
+                        f"Detections: {len(detections)} | "
+                        f"Source: {tracked_ball.source} | "
+                        f"Missed: {tracked_ball.missed_frames}"
+                    )
+                else:
+                    print(f"[{camera_name}] Detections: {len(detections)} | Tracker inactive")
+
+                if config.show_debug:
+                    cv2.imshow(config.window_name, annotated_frame)
+
+            if active_cameras == 0:
                 break
 
-            annotated_frame, detections, tracked_ball = pipeline.process_frame(frame)
-            writer.write(annotated_frame)
-
-            if tracked_ball is not None:
-                print(
-                    f"Detections: {len(detections)} | "
-                    f"Source: {tracked_ball.source} | "
-                    f"Missed: {tracked_ball.missed_frames}"
-                )
-            else:
-                print(f"Detections: {len(detections)} | Tracker inactive")
-
-            if config.show_debug:
-                cv2.imshow(config.window_name, annotated_frame)
+            if any(runtime["config"].show_debug for runtime in camera_runtimes):
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     finally:
-        cap.release()
-        writer.release()
+        for runtime in camera_runtimes:
+            runtime["cap"].release()
+            runtime["writer"].release()
+            print(f"[{runtime['camera_name']}] Output salvato in: {runtime['config'].output_path}")
         cv2.destroyAllWindows()
 
     print(f"Output salvato in: {config.output_path}")
