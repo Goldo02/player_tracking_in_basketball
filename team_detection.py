@@ -1,10 +1,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
+import argparse
 import cv2
 import numpy as np
-
 
 @dataclass
 class BBox:
@@ -26,7 +25,6 @@ class PipelineDebugData:
     fg_mask_filtered: Optional[np.ndarray] = None
     fg_mask_final: Optional[np.ndarray] = None
     color_debug: Optional[np.ndarray] = None
-
 
 @dataclass
 class ColorFilterConfig:
@@ -58,11 +56,98 @@ class ColorFilterConfig:
     floor_blob_min_bottom_minus_top: float = 0.14
     floor_blob_min_mean_y_ratio: float = 0.54
 
-
 @dataclass
 class TeamDetectionConfig:
+    video_path: str
+    output_path: str
+
+    min_area: int
+    min_aspect_ratio: float
+
+    mog2_history: int
+    mog2_var_threshold: int
+
+    warmup_frames: int
+    steady_learning_rate: float
+
+    binary_threshold: int
+
+    open_kernel_size: Tuple[int, int]
+    close_kernel_size: Tuple[int, int]
+
+    roi_points: Tuple[Tuple[int, int], ...]
+
+    show_debug: bool
+    show_color_debug: bool
+    output_mask_only: bool
+
+
+@dataclass
+class FrontalTeamDetectionConfig(TeamDetectionConfig):
     video_path: str = "./dataset/videos/frontal_out13.mp4"
-    output_path: str = "./tmp_output/output_mask.mp4"
+    output_path: str = "./tmp_output/output_mask_frontal.mp4"
+
+    min_area: int = 800
+    min_aspect_ratio: float = 1.0
+
+    mog2_history: int = 400
+    mog2_var_threshold: int = 64
+
+    warmup_frames: int = 100
+    steady_learning_rate: float = 0.001
+
+    binary_threshold: int = 200
+
+    open_kernel_size: Tuple[int, int] = (3, 3)
+    close_kernel_size: Tuple[int, int] = (3, 12)
+
+    roi_points: Tuple[Tuple[int, int], ...] = (
+        (0, 1295),
+        (0, 1678),
+        (3840, 1678),
+        (3840, 1415),
+        (3115, 1000),
+        (600, 960),
+    )
+
+    show_debug: bool = True
+    show_color_debug: bool = False
+    output_mask_only: bool = True
+
+@dataclass
+class RightTeamDetectionConfig(TeamDetectionConfig):
+    video_path: str = "./dataset/videos/right_out2.mp4"
+    output_path: str = "./tmp_output/output_mask_right.mp4"
+
+    min_area: int = 1200
+    min_aspect_ratio: float = 0.8
+
+    mog2_history: int = 500
+    mog2_var_threshold: int = 80
+
+    warmup_frames: int = 150
+    steady_learning_rate: float = 0.002
+
+    binary_threshold: int = 180
+
+    open_kernel_size: Tuple[int, int] = (5, 5)
+    close_kernel_size: Tuple[int, int] = (5, 15)
+
+    roi_points: Tuple[Tuple[int, int], ...] = (
+        (0, 1000),
+        (3840, 1000),
+        (3840, 1678),
+        (0, 1678),
+    )
+
+    show_debug: bool = True
+    show_color_debug: bool = False
+    output_mask_only: bool = True
+
+@dataclass
+class LeftTeamDetectionConfig(TeamDetectionConfig):
+    video_path: str = "./dataset/videos/left_out4.mp4"
+    output_path: str = "./tmp_output/output_mask_left.mp4"
     min_area: int = 800
     min_aspect_ratio: float = 1.0
     mog2_history: int = 400
@@ -397,10 +482,32 @@ def setup_windows(show_color_debug: bool) -> None:
         cv2.namedWindow(name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(name, 800, 450)
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Team Detection Pipeline")
+
+    parser.add_argument(
+        "view",
+        choices=["frontal", "left", "right"],
+        help="Tipo di configurazione da utilizzare",
+    )
+
+    return parser.parse_args()
+
+
+def build_config(view: str):
+    if view == "frontal":
+        return FrontalTeamDetectionConfig()
+    elif view == "left":
+        return LeftTeamDetectionConfig()
+    elif view == "right":
+        return RightTeamDetectionConfig()
+
+    raise ValueError(f"Configurazione non valida: {view}")
 
 def main() -> None:
-    config = TeamDetectionConfig()
-    color_filter = ColorFilter(ColorFilterConfig())
+    args = parse_args()
+    config = build_config(args.view)
+    color_filter = ColorFilter(ColorFilterConfig()) 
     pipeline = TeamDetectionPipeline(config, color_filter)
 
     cap = cv2.VideoCapture(config.video_path)

@@ -21,13 +21,38 @@ class BallDetection:
 
 
 @dataclass
+class CameraView:
+    """Configuration for a single camera view."""
+    name: str
+    video_path: str
+    output_path: str
+
+
+@dataclass
 class BallDetectionConfig:
     model_path: str = "./best.pt"
-    video_path: str = "./dataset/videos/frontal_out13.mp4"
-    output_path: str = "./tmp_output/output_mask_ball.mp4"
     show_debug: bool = True
     window_name: str = "YOLOv8 Inference"
     window_size: Tuple[int, int] = (800, 450)
+
+    def get_views(self) -> List[CameraView]:
+        return [
+            CameraView(
+                name="Left",
+                video_path="./dataset/videos/left_out4.mp4",
+                output_path="./tmp_output/output_mask_ball_left.mp4",
+            ),
+            CameraView(
+                name="Frontal",
+                video_path="./dataset/videos/frontal_out13.mp4",
+                output_path="./tmp_output/output_mask_ball_frontal.mp4",
+            ),
+            CameraView(
+                name="Right",
+                video_path="./dataset/videos/right_out2.mp4",
+                output_path="./tmp_output/output_mask_ball_right.mp4",
+            ),
+        ]
 
 
 class YoloBallDetectionPipeline:
@@ -99,6 +124,20 @@ class YoloBallDetectionPipeline:
             )
 
 
+def _draw_view_label(frame: np.ndarray, label: str) -> None:
+    """Draw the camera view name as a label in the top-left corner."""
+    cv2.putText(
+        frame,
+        label,
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+
 def ensure_output_dir(path_str: str) -> None:
     Path(path_str).parent.mkdir(parents=True, exist_ok=True)
 
@@ -111,51 +150,67 @@ def setup_window(window_name: str, window_size: Tuple[int, int]) -> None:
 def main() -> None:
     config = BallDetectionConfig()
     pipeline = YoloBallDetectionPipeline(config)
+    views = config.get_views()
 
-    cap = cv2.VideoCapture(config.video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Errore apertura video: {config.video_path}")
+    # Open all video captures
+    caps: List[cv2.VideoCapture] = []
+    for view in views:
+        cap = cv2.VideoCapture(view.video_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Errore apertura video: {view.video_path}")
+        caps.append(cap)
 
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-
-    ensure_output_dir(config.output_path)
-    writer = cv2.VideoWriter(
-        config.output_path,
-        cv2.VideoWriter_fourcc(*"mp4v"),
-        fps,
-        (width, height),
-    )
+    # Create writers for each view
+    writers: List[cv2.VideoWriter] = []
+    for cap, view in zip(caps, views):
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        ensure_output_dir(view.output_path)
+        writer = cv2.VideoWriter(
+            view.output_path,
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (w, h),
+        )
+        writers.append(writer)
 
     if config.show_debug:
-        setup_window(config.window_name, config.window_size)
+        for view in views:
+            setup_window(view.name, config.window_size)
 
     try:
         while True:
-            ret, frame = cap.read()
-            if not ret:
+            all_done = True
+
+            for cap, view, writer in zip(caps, views, writers):
+                ret, frame = cap.read()
+                if not ret:
+                    continue
+
+                all_done = False
+                annotated_frame, detections, best_detection = pipeline.process_frame(frame)
+                _draw_view_label(annotated_frame, view.name)
+                writer.write(annotated_frame)
+
+                if config.show_debug:
+                    cv2.imshow(view.name, annotated_frame)
+
+            if all_done:
                 break
 
-            annotated_frame, detections, best_detection = pipeline.process_frame(frame)
-            writer.write(annotated_frame)
-
-            # if best_detection is not None:
-            #     print(
-            #         f"Detections: {len(detections)} | "
-            #         f"Best confidence: {best_detection.score:.2f}"
-            #     )
-
             if config.show_debug:
-                cv2.imshow(config.window_name, annotated_frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     finally:
-        cap.release()
-        writer.release()
+        for cap in caps:
+            cap.release()
+        for writer in writers:
+            writer.release()
         cv2.destroyAllWindows()
 
-    print(f"Output salvato in: {config.output_path}")
+    for view in views:
+        print(f"Output salvato in: {view.output_path}")
 
 
 if __name__ == "__main__":
