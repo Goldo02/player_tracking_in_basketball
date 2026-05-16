@@ -1,9 +1,11 @@
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import argparse
 import cv2
 import numpy as np
+from ultralytics import YOLO
 
 @dataclass
 class BBox:
@@ -80,6 +82,14 @@ class TeamDetectionConfig:
     show_debug: bool
     show_color_debug: bool
     output_mask_only: bool
+
+    # YOLO refinement config
+    yolo_model_path: str = "yolov8n-seg.pt"
+    yolo_conf_threshold: float = 0.35
+    enable_yolo_refinement: bool = True
+    merged_blob_area_ratio: float = 1.4
+    merged_blob_min_width: int = 90
+    show_yolo_refinement_debug: bool = True
 
 
 @dataclass
@@ -351,6 +361,75 @@ class ColorFilter:
         return cv2.resize(image, (new_width, target_height), interpolation=cv2.INTER_NEAREST)
 
 
+class YoloBlobRefiner:
+    """Runs YOLO segmentation on a cropped ROI to split merged blobs."""
+
+    def __init__(self, model_path: str, conf_threshold: float):
+        self.model = YOLO(model_path)
+        self.conf_threshold = conf_threshold
+
+    def refine(
+        self, frame: np.ndarray, bbox: BBox,
+    ) -> Tuple[List[BBox], List[np.ndarray]]:
+        """Return (sub_detections, global_masks) for persons found in bbox ROI."""
+        x1, y1 = max(0, bbox.x), max(0, bbox.y)
+        x2 = min(frame.shape[1], bbox.x + bbox.w)
+        y2 = min(frame.shape[0], bbox.y + bbox.h)
+        roi = frame[y1:y2, x1:x2]
+        if roi.size == 0:
+            return [], []
+
+        results = self.model(roi, verbose=False, conf=self.conf_threshold)
+        result = results[0]
+        if result.boxes is None or len(result.boxes) == 0:
+            return [], []
+
+        classes = result.boxes.cls.cpu().numpy().astype(int)
+        confs = result.boxes.conf.cpu().numpy()
+        boxes = result.boxes.xyxy.cpu().numpy().astype(int)
+
+        # Try to get segmentation masks
+        has_masks = result.masks is not None and len(result.masks) > 0
+        if has_masks:
+            raw_masks = result.masks.data.cpu().numpy()  # (N, mask_h, mask_w)
+
+        fh, fw = frame.shape[:2]
+        sub_detections: List[BBox] = []
+        global_masks: List[np.ndarray] = []
+
+        for idx, (cls_id, conf, box) in enumerate(zip(classes, confs, boxes)):
+            if cls_id != 0:  # person only
+                continue
+            bx1, by1, bx2, by2 = box.tolist()
+            w = bx2 - bx1
+            h = by2 - by1
+            area = w * h
+            if area <= 0:
+                continue
+            sub_detections.append(BBox(
+                x=x1 + bx1, y=y1 + by1,
+                w=w, h=h, area=area,
+                aspect_ratio=h / (w + 1e-5),
+            ))
+
+            # Build full-frame mask for this detection
+            if has_masks and idx < len(raw_masks):
+                roi_mask = cv2.resize(
+                    raw_masks[idx], (x2 - x1, y2 - y1),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+                full_mask = np.zeros((fh, fw), dtype=np.uint8)
+                full_mask[y1:y2, x1:x2] = (roi_mask > 0.5).astype(np.uint8) * 255
+            else:
+                # Fallback: filled bbox as mask
+                full_mask = np.zeros((fh, fw), dtype=np.uint8)
+                cv2.rectangle(full_mask, (x1 + bx1, y1 + by1),
+                              (x1 + bx2, y1 + by2), 255, -1)
+            global_masks.append(full_mask)
+
+        return sub_detections, global_masks
+
+
 class TeamDetectionPipeline:
     def __init__(self, config: TeamDetectionConfig, color_filter: ColorFilter):
         self.config = config
@@ -364,6 +443,10 @@ class TeamDetectionPipeline:
         )
         self.kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, config.open_kernel_size)
         self.kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, config.close_kernel_size)
+        self._recent_areas: deque = deque(maxlen=100)
+        self._yolo_refiner: Optional[YoloBlobRefiner] = None
+        if config.enable_yolo_refinement:
+            self._yolo_refiner = YoloBlobRefiner(config.yolo_model_path, config.yolo_conf_threshold)
         self.roi_points = np.array(config.roi_points, dtype=np.int32)
 
     def process_frame(self, frame: np.ndarray) -> List[BBox]:
@@ -401,6 +484,14 @@ class TeamDetectionPipeline:
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, self.kernel_close)
         return fg_mask_raw, fg_mask
 
+    def _is_potential_merged_blob(self, bbox: BBox) -> bool:
+        if bbox.w < self.config.merged_blob_min_width:
+            return False
+        if not self._recent_areas:
+            return bbox.w >= self.config.merged_blob_min_width
+        avg_area = sum(self._recent_areas) / len(self._recent_areas)
+        return bbox.area > avg_area * self.config.merged_blob_area_ratio
+
     def _extract_detections(
         self,
         frame: np.ndarray,
@@ -421,9 +512,42 @@ class TeamDetectionPipeline:
             if cv2.countNonZero(overlap) == 0:
                 continue
 
+            # Check for merged blob and attempt YOLO refinement
+            if (self._yolo_refiner is not None
+                    and self._is_potential_merged_blob(bbox)):
+                sub_dets, yolo_masks = self._yolo_refiner.refine(frame, bbox)
+                if len(sub_dets) > 1:
+                    # Store merged bbox and YOLO masks for debug overlay
+                    if not hasattr(self, '_merged_debug'):
+                        self._merged_debug = []
+                    if not hasattr(self, '_yolo_masks_debug'):
+                        self._yolo_masks_debug = []
+                    self._merged_debug.append(bbox)
+                    self._yolo_masks_debug.extend(yolo_masks)
+
+                    for sub in sub_dets:
+                        if sub.area < self.config.min_area:
+                            continue
+                        if sub.aspect_ratio < self.config.min_aspect_ratio:
+                            continue
+                        sub_mask = np.zeros_like(fg_mask)
+                        cv2.rectangle(sub_mask,
+                                      (sub.x, sub.y),
+                                      (sub.x + sub.w, sub.y + sub.h), 255, -1)
+                        sub_fg = cv2.bitwise_and(sub_mask, fg_mask)
+                        if not self.color_filter.is_valid(frame, sub, sub_fg):
+                            continue
+                        self._recent_areas.append(sub.area)
+                        clean_mask[sub.y:sub.y+sub.h, sub.x:sub.x+sub.w] = \
+                            fg_mask[sub.y:sub.y+sub.h, sub.x:sub.x+sub.w]
+                        detections.append(sub)
+                    continue
+
+            # Normal path
             if not self.color_filter.is_valid(frame, bbox, component_mask):
                 continue
 
+            self._recent_areas.append(bbox.area)
             clean_mask[labels == component_id] = 255
             detections.append(bbox)
 
@@ -446,10 +570,37 @@ class TeamDetectionPipeline:
         return BBox(x=x, y=y, w=w, h=h, area=area, aspect_ratio=aspect_ratio)
 
 
-def draw_detections(frame: np.ndarray, detections: List[BBox], roi_points: np.ndarray) -> np.ndarray:
+def draw_detections(
+    frame: np.ndarray,
+    detections: List[BBox],
+    roi_points: np.ndarray,
+    merged_blobs: Optional[List[BBox]] = None,
+    yolo_masks: Optional[List[np.ndarray]] = None,
+    show_refinement_debug: bool = False,
+) -> np.ndarray:
     overlay = frame.copy()
     cv2.polylines(overlay, [roi_points], True, (0, 255, 0), 3)
     output = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+
+    # Debug: draw YOLO segmentation masks in light-blue transparent
+    if show_refinement_debug and yolo_masks:
+        orange = np.zeros_like(output)
+        orange[:] = (255, 200, 0)  # BGR light blue / cyan
+        combined_mask = np.zeros(output.shape[:2], dtype=np.uint8)
+        for m in yolo_masks:
+            combined_mask = cv2.bitwise_or(combined_mask, m)
+        mask_bool = combined_mask > 0
+        output[mask_bool] = cv2.addWeighted(
+            output, 0.55, orange, 0.45, 0,
+        )[mask_bool]
+
+    # Debug: draw merged blob bboxes in red
+    if show_refinement_debug and merged_blobs:
+        for mb in merged_blobs:
+            cv2.rectangle(output, (mb.x, mb.y),
+                          (mb.x + mb.w, mb.y + mb.h), (0, 0, 255), 3)
+            cv2.putText(output, "MERGED", (mb.x, max(20, mb.y - 15)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
 
     for bbox in detections:
         top_left = (bbox.x, bbox.y)
@@ -534,8 +685,19 @@ def main() -> None:
 
             detections = pipeline.process_frame(frame)
 
+            # Grab merged-blob and YOLO masks debug info then reset
+            merged_blobs = getattr(pipeline, '_merged_debug', [])
+            yolo_masks = getattr(pipeline, '_yolo_masks_debug', [])
+            pipeline._merged_debug = []
+            pipeline._yolo_masks_debug = []
+
             if config.show_debug:
-                detection_frame = draw_detections(frame, detections, pipeline.roi_points)
+                detection_frame = draw_detections(
+                    frame, detections, pipeline.roi_points,
+                    merged_blobs=merged_blobs,
+                    yolo_masks=yolo_masks,
+                    show_refinement_debug=config.show_yolo_refinement_debug,
+                )
                 cv2.imshow("Original", frame)
                 cv2.imshow("Detections", detection_frame)
                 cv2.imshow("Foreground RAW", pipeline.debug_data.fg_mask_raw)
