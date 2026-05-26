@@ -97,8 +97,8 @@ class FrontalTeamDetectionConfig(TeamDetectionConfig):
     video_path: str = "./dataset/videos/frontal_out13.mp4"
     output_path: str = "./tmp_output/output_mask_frontal.mp4"
 
-    min_area: int = 800
-    min_aspect_ratio: float = 1.0
+    min_area: int = 925
+    min_aspect_ratio: float = 1.2
 
     mog2_history: int = 400
     mog2_var_threshold: int = 64
@@ -109,7 +109,7 @@ class FrontalTeamDetectionConfig(TeamDetectionConfig):
     binary_threshold: int = 200
 
     open_kernel_size: Tuple[int, int] = (3, 3)
-    close_kernel_size: Tuple[int, int] = (3, 12)
+    close_kernel_size: Tuple[int, int] = (10, 30)
 
     roi_points: Tuple[Tuple[int, int], ...] = (
         (0, 1295),
@@ -501,6 +501,7 @@ class TeamDetectionPipeline:
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_mask)
         clean_mask = np.zeros_like(fg_mask)
         detections: List[BBox] = []
+        temp_yolo_pairs: List[Tuple[BBox, np.ndarray]] = []
 
         for component_id in range(1, num_labels):
             bbox = self._component_to_bbox(stats, component_id)
@@ -517,19 +518,22 @@ class TeamDetectionPipeline:
                     and self._is_potential_merged_blob(bbox)):
                 sub_dets, yolo_masks = self._yolo_refiner.refine(frame, bbox)
                 if len(sub_dets) > 1:
-                    # Store merged bbox and YOLO masks for debug overlay
+                    # Store merged bbox for debug overlay
                     if not hasattr(self, '_merged_debug'):
                         self._merged_debug = []
-                    if not hasattr(self, '_yolo_masks_debug'):
-                        self._yolo_masks_debug = []
                     self._merged_debug.append(bbox)
-                    self._yolo_masks_debug.extend(yolo_masks)
 
-                    for sub in sub_dets:
+                    for sub, yolo_m in zip(sub_dets, yolo_masks):
                         if sub.area < self.config.min_area:
                             continue
                         if sub.aspect_ratio < self.config.min_aspect_ratio:
                             continue
+
+                        # Discard sub-detections that are outside the RoI and do not touch the inside
+                        sub_roi = roi_mask[sub.y:sub.y+sub.h, sub.x:sub.x+sub.w]
+                        if sub_roi.size == 0 or cv2.countNonZero(sub_roi) == 0:
+                            continue
+
                         sub_mask = np.zeros_like(fg_mask)
                         cv2.rectangle(sub_mask,
                                       (sub.x, sub.y),
@@ -537,6 +541,10 @@ class TeamDetectionPipeline:
                         sub_fg = cv2.bitwise_and(sub_mask, fg_mask)
                         if not self.color_filter.is_valid(frame, sub, sub_fg):
                             continue
+
+                        # Temporarily store validated sub-detection YOLO masks
+                        temp_yolo_pairs.append((sub, yolo_m))
+
                         self._recent_areas.append(sub.area)
                         clean_mask[sub.y:sub.y+sub.h, sub.x:sub.x+sub.w] = \
                             fg_mask[sub.y:sub.y+sub.h, sub.x:sub.x+sub.w]
@@ -550,6 +558,25 @@ class TeamDetectionPipeline:
             self._recent_areas.append(bbox.area)
             clean_mask[labels == component_id] = 255
             detections.append(bbox)
+
+        # Cap detections to at most 12: sort by area ascending and discard the smallest
+        if len(detections) > 12:
+            print(f"[DEBUG] Capping detections from {len(detections)} to 12. Sorting by area and discarding the smallest.")
+            detections.sort(key=lambda x: x.area)
+            detections = detections[-12:]
+            
+            # Recreate clean_mask using only the kept detections
+            clean_mask = np.zeros_like(fg_mask)
+            for det in detections:
+                clean_mask[det.y:det.y+det.h, det.x:det.x+det.w] = \
+                    fg_mask[det.y:det.y+det.h, det.x:det.x+det.w]
+
+        # Reconstruct _yolo_masks_debug with only the kept sub-detections' masks
+        kept_coords = {(d.x, d.y, d.w, d.h) for d in detections}
+        self._yolo_masks_debug = [
+            m for sub_bbox, m in temp_yolo_pairs
+            if (sub_bbox.x, sub_bbox.y, sub_bbox.w, sub_bbox.h) in kept_coords
+        ]
 
         return detections, clean_mask
 
@@ -616,6 +643,18 @@ def draw_detections(
             (0, 255, 0),
             1,
         )
+
+    # Draw simple detection count text in the top-left corner
+    cv2.putText(
+        output,
+        f"Detections: {len(detections)}",
+        (30, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.2,
+        (0, 255, 0),  # vibrant green matching detections
+        3,
+        lineType=cv2.LINE_AA
+    )
 
     return output
 
