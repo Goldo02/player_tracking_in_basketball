@@ -440,6 +440,8 @@ class TeamDetectionPipeline:
         self.config = config
         self.color_filter = color_filter
         self.frame_id = 0
+        self.yolo_triggers_in_frame = 0
+        self._yolo_triggered_bboxes_debug: List[BBox] = []
         self.debug_data = PipelineDebugData()
         self.bg_subtractor = cv2.createBackgroundSubtractorMOG2(
             history=config.mog2_history,
@@ -471,6 +473,8 @@ class TeamDetectionPipeline:
             self.gt_prefix = ""
 
     def process_frame(self, frame: np.ndarray) -> List[BBox]:
+        self.yolo_triggers_in_frame = 0
+        self._yolo_triggered_bboxes_debug = []
         roi_mask = self._build_roi_mask(frame.shape[:2])
         fg_mask_raw, fg_mask_filtered = self._compute_foreground(frame)
         detections, fg_mask_final = self._extract_detections(frame, fg_mask_filtered, roi_mask)
@@ -585,6 +589,8 @@ class TeamDetectionPipeline:
             # Check for merged blob and attempt YOLO refinement
             if (self._yolo_refiner is not None
                     and self._is_potential_merged_blob(bbox, frame.shape[0])):
+                self.yolo_triggers_in_frame += 1
+                self._yolo_triggered_bboxes_debug.append(bbox)
                 sub_dets, yolo_masks = self._yolo_refiner.refine(frame, bbox)
                 if len(sub_dets) > 1:
                     # Store merged bbox for debug overlay
@@ -629,16 +635,16 @@ class TeamDetectionPipeline:
             detections.append(bbox)
 
         # Cap detections to at most 12: sort by area ascending and discard the smallest
-        if len(detections) > 12:
-            print(f"[DEBUG] Capping detections from {len(detections)} to 12. Sorting by area and discarding the smallest.")
-            detections.sort(key=lambda x: x.area)
-            detections = detections[-12:]
+        # if len(detections) > 12:
+        #     print(f"[DEBUG] Capping detections from {len(detections)} to 12. Sorting by area and discarding the smallest.")
+        #     detections.sort(key=lambda x: x.area)
+        #     detections = detections[-12:]
             
-            # Recreate clean_mask using only the kept detections
-            clean_mask = np.zeros_like(fg_mask)
-            for det in detections:
-                clean_mask[det.y:det.y+det.h, det.x:det.x+det.w] = \
-                    fg_mask[det.y:det.y+det.h, det.x:det.x+det.w]
+        #     # Recreate clean_mask using only the kept detections
+        #     clean_mask = np.zeros_like(fg_mask)
+        #     for det in detections:
+        #         clean_mask[det.y:det.y+det.h, det.x:det.x+det.w] = \
+        #             fg_mask[det.y:det.y+det.h, det.x:det.x+det.w]
 
         # Reconstruct _yolo_masks_debug with only the kept sub-detections' masks
         kept_coords = {(d.x, d.y, d.w, d.h) for d in detections}
@@ -666,14 +672,56 @@ class TeamDetectionPipeline:
         return BBox(x=x, y=y, w=w, h=h, area=area, aspect_ratio=aspect_ratio)
 
 
+def draw_top_right_text(
+    frame: np.ndarray,
+    text: str,
+    y: int = 60,
+    font_scale: float = 1.2,
+    thickness: int = 3,
+    color: Tuple[int, int, int] = (0, 255, 255),
+) -> None:
+    text_size, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    x = max(30, frame.shape[1] - text_size[0] - 30)
+    cv2.putText(
+        frame,
+        text,
+        (x, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        color,
+        thickness,
+        lineType=cv2.LINE_AA,
+    )
+
+
+def draw_yolo_trigger_labels(frame: np.ndarray, triggered_bboxes: List[BBox]) -> None:
+    for index, bbox in enumerate(triggered_bboxes, start=1):
+        label = f"YOLO TRIGGER #{index}"
+        text_x = min(frame.shape[1] - 260, bbox.x + bbox.w + 10)
+        text_x = max(10, text_x)
+        text_y = max(30, bbox.y + 30)
+        cv2.putText(
+            frame,
+            label,
+            (text_x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2,
+            lineType=cv2.LINE_AA,
+        )
+
+
 def draw_detections(
     frame: np.ndarray,
     detections: List[BBox],
     roi_points: np.ndarray,
     merged_blobs: Optional[List[BBox]] = None,
+    yolo_triggered_bboxes: Optional[List[BBox]] = None,
     yolo_masks: Optional[List[np.ndarray]] = None,
     show_refinement_debug: bool = False,
     merged_blob_area_ratio: float = 1.4,
+    yolo_trigger_count: int = 0,
 ) -> np.ndarray:
     overlay = frame.copy()
     cv2.polylines(overlay, [roi_points], True, (0, 255, 0), 3)
@@ -698,6 +746,9 @@ def draw_detections(
                           (mb.x + mb.w, mb.y + mb.h), (0, 0, 255), 3)
             cv2.putText(output, "MERGED", (mb.x, max(20, mb.y - 15)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
+    if yolo_triggered_bboxes:
+        draw_yolo_trigger_labels(output, yolo_triggered_bboxes)
 
     for bbox in detections:
         top_left = (bbox.x, bbox.y)
@@ -740,6 +791,7 @@ def draw_detections(
         3,
         lineType=cv2.LINE_AA
     )
+    draw_top_right_text(output, f"YOLO triggers: {yolo_trigger_count}")
 
     return output
 
@@ -748,6 +800,7 @@ def draw_detections_for_video(
     frame: np.ndarray,
     detections: List[BBox],
     roi_points: np.ndarray,
+    yolo_trigger_count: int = 0,
 ) -> np.ndarray:
     """Draw ONLY the final green BBox rectangles + detection count for the saved video.
     No MERGED boxes, no YOLO masks, no debug overlays."""
@@ -772,6 +825,7 @@ def draw_detections_for_video(
         3,
         lineType=cv2.LINE_AA,
     )
+    draw_top_right_text(output, f"YOLO triggers: {yolo_trigger_count}")
     return output
 
 
@@ -862,6 +916,7 @@ def main() -> None:
 
             # Grab merged-blob and YOLO masks debug info then reset
             merged_blobs = getattr(pipeline, '_merged_debug', [])
+            yolo_triggered_bboxes = getattr(pipeline, '_yolo_triggered_bboxes_debug', [])
             yolo_masks = getattr(pipeline, '_yolo_masks_debug', [])
             pipeline._merged_debug = []
             pipeline._yolo_masks_debug = []
@@ -870,8 +925,10 @@ def main() -> None:
                 detection_frame = draw_detections(
                     frame, detections, pipeline.roi_points,
                     merged_blobs=merged_blobs,
+                    yolo_triggered_bboxes=yolo_triggered_bboxes,
                     yolo_masks=yolo_masks,
                     show_refinement_debug=config.show_yolo_refinement_debug,
+                    yolo_trigger_count=pipeline.yolo_triggers_in_frame,
                 )
                 cv2.imshow("Original", frame)
                 cv2.imshow("Detections", detection_frame)
@@ -885,7 +942,12 @@ def main() -> None:
                     break
 
             # Save clean frame: only green BBox + detection count (no MERGED / YOLO overlays)
-            frame_to_save = draw_detections_for_video(frame, detections, pipeline.roi_points)
+            frame_to_save = draw_detections_for_video(
+                frame,
+                detections,
+                pipeline.roi_points,
+                yolo_trigger_count=pipeline.yolo_triggers_in_frame,
+            )
             writer.write(frame_to_save)
     finally:
         cap.release()
