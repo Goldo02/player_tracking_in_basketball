@@ -208,7 +208,7 @@ def main() -> None:
 
     if args.conf is not None:
         config.yolo_conf_threshold = args.conf
-    if args.no_display:
+    if args.no_windows:
         config.show_debug = False
 
     # Personalizziamo il percorso dell'output per evidenziare il tracking

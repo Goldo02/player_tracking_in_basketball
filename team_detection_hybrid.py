@@ -5,7 +5,9 @@ from typing import Dict, List, Optional, Tuple
 import argparse
 import cv2
 import numpy as np
+import os
 from ultralytics import YOLO
+from evaluation_utils import load_ground_truth_boxes, match_detections_to_ground_truth, print_detection_report
 
 @dataclass
 class BBox:
@@ -18,6 +20,9 @@ class BBox:
     color_score: float = 0.0
     color_label: str = "unknown"
     color_breakdown: Dict[str, float] = field(default_factory=dict)
+    # Debug fields for dynamic merged-blob detection
+    w_expected: float = 0.0
+    is_yolo_triggered: bool = False
 
 
 @dataclass
@@ -449,6 +454,22 @@ class TeamDetectionPipeline:
             self._yolo_refiner = YoloBlobRefiner(config.yolo_model_path, config.yolo_conf_threshold)
         self.roi_points = np.array(config.roi_points, dtype=np.int32)
 
+        # Metrics counters for offline evaluation
+        self.total_tp = 0
+        self.total_fp = 0
+        self.total_fn = 0
+        # Ground truth directory (expects YOLO txt files)
+        self.gt_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset", "labels")
+        # Determine prefix for GT files based on view configuration
+        if isinstance(config, FrontalTeamDetectionConfig):
+            self.gt_prefix = "out13"
+        elif isinstance(config, LeftTeamDetectionConfig):
+            self.gt_prefix = "out4"
+        elif isinstance(config, RightTeamDetectionConfig):
+            self.gt_prefix = "out2"
+        else:
+            self.gt_prefix = ""
+
     def process_frame(self, frame: np.ndarray) -> List[BBox]:
         roi_mask = self._build_roi_mask(frame.shape[:2])
         fg_mask_raw, fg_mask_filtered = self._compute_foreground(frame)
@@ -484,13 +505,61 @@ class TeamDetectionPipeline:
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, self.kernel_close)
         return fg_mask_raw, fg_mask
 
-    def _is_potential_merged_blob(self, bbox: BBox) -> bool:
-        if bbox.w < self.config.merged_blob_min_width:
+
+    def _load_ground_truth(self, rf_index: int, frame_shape: Tuple[int, int]) -> List[Tuple[int, int, int, int]]:
+        return load_ground_truth_boxes(
+            self.gt_dir,
+            self.gt_prefix,
+            rf_index,
+            frame_shape,
+        )
+
+    def _update_metrics(self, detections: List[BBox], frame_shape: Tuple[int, int], rf_index: Optional[int] = None):
+        if rf_index is None:
+            rf_index = self.frame_id
+        gt_boxes = self._load_ground_truth(rf_index, frame_shape)
+        if not gt_boxes:
+            return
+        det_boxes = [(d.x, d.y, d.x + d.w, d.y + d.h) for d in detections]
+        tp, fp, fn = match_detections_to_ground_truth(det_boxes, gt_boxes)
+        self.total_tp += tp
+        self.total_fp += fp
+        self.total_fn += fn
+
+    def _final_report(self):
+        print_detection_report(self.total_tp, self.total_fp, self.total_fn)
+
+    def _is_potential_merged_blob(self, bbox: BBox, frame_height: int) -> bool:
+        """Determine if a bbox is a potential merged blob using dynamic width expectation.
+
+        The expected width for a single player is linearly interpolated based on the
+        bottom Y coordinate of the bbox (y_base = y + h). Closer to the camera (larger y_base)
+        yields a larger expected width.
+        """
+        # Compute base Y coordinate (feet of the player)
+        y_base = bbox.y + bbox.h
+        # Anchor points for interpolation
+        y_far = frame_height * 0.5
+        w_far = 35.0
+        y_near = frame_height * 0.95
+        w_near = 110.0
+        # Clamp ratio between 0 and 1
+        if y_near == y_far:
+            ratio = 0.0
+        else:
+            ratio = (y_base - y_far) / (y_near - y_far)
+            ratio = max(0.0, min(1.0, ratio))
+        # Expected width for a single player at this distance
+        w_expected = w_far + ratio * (w_near - w_far)
+        bbox.w_expected = w_expected
+        # Apply merged blob detection threshold
+        threshold = w_expected * self.config.merged_blob_area_ratio
+        if bbox.w > threshold:
+            bbox.is_yolo_triggered = True
+            return True
+        else:
+            bbox.is_yolo_triggered = False
             return False
-        if not self._recent_areas:
-            return bbox.w >= self.config.merged_blob_min_width
-        avg_area = sum(self._recent_areas) / len(self._recent_areas)
-        return bbox.area > avg_area * self.config.merged_blob_area_ratio
 
     def _extract_detections(
         self,
@@ -515,7 +584,7 @@ class TeamDetectionPipeline:
 
             # Check for merged blob and attempt YOLO refinement
             if (self._yolo_refiner is not None
-                    and self._is_potential_merged_blob(bbox)):
+                    and self._is_potential_merged_blob(bbox, frame.shape[0])):
                 sub_dets, yolo_masks = self._yolo_refiner.refine(frame, bbox)
                 if len(sub_dets) > 1:
                     # Store merged bbox for debug overlay
@@ -604,6 +673,7 @@ def draw_detections(
     merged_blobs: Optional[List[BBox]] = None,
     yolo_masks: Optional[List[np.ndarray]] = None,
     show_refinement_debug: bool = False,
+    merged_blob_area_ratio: float = 1.4,
 ) -> np.ndarray:
     overlay = frame.copy()
     cv2.polylines(overlay, [roi_points], True, (0, 255, 0), 3)
@@ -633,6 +703,21 @@ def draw_detections(
         top_left = (bbox.x, bbox.y)
         bottom_right = (bbox.x + bbox.w, bbox.y + bbox.h)
         cv2.rectangle(output, top_left, bottom_right, (0, 255, 0), 2)
+        # Debug overlay for expected width and trigger
+        if getattr(bbox, "w_expected", 0) > 0:
+            y_base = bbox.y + bbox.h
+            # Yellow line: expected width
+            exp_len = int(bbox.w_expected)
+            start_x = int(bbox.x + (bbox.w - exp_len) / 2)
+            cv2.line(output, (start_x, y_base + 5), (start_x + exp_len, y_base + 5), (0, 255, 255), 2)
+            # Red line: critical threshold
+            crit_len = int(bbox.w_expected * merged_blob_area_ratio)
+            start_x_red = int(bbox.x + (bbox.w - crit_len) / 2)
+            cv2.line(output, (start_x_red, y_base + 12), (start_x_red + crit_len, y_base + 12), (0, 0, 255), 2)
+            # Debug text
+            txt = f"W: {bbox.w:.1f} / MaxW: {crit_len:.1f}"
+            txt_color = (0, 0, 255) if getattr(bbox, "is_yolo_triggered", False) else (0, 255, 0)
+            cv2.putText(output, txt, (bbox.x, max(20, bbox.y - 25)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, txt_color, 1)
         label = f"{bbox.color_label}:{bbox.color_score:.2f} A:{bbox.area}"
         cv2.putText(
             output,
@@ -659,6 +744,37 @@ def draw_detections(
     return output
 
 
+def draw_detections_for_video(
+    frame: np.ndarray,
+    detections: List[BBox],
+    roi_points: np.ndarray,
+) -> np.ndarray:
+    """Draw ONLY the final green BBox rectangles + detection count for the saved video.
+    No MERGED boxes, no YOLO masks, no debug overlays."""
+    output = frame.copy()
+    cv2.polylines(output, [roi_points], True, (0, 255, 0), 2)
+
+    for bbox in detections:
+        cv2.rectangle(output, (bbox.x, bbox.y),
+                      (bbox.x + bbox.w, bbox.y + bbox.h), (0, 255, 0), 2)
+        label = f"{bbox.color_label}:{bbox.color_score:.2f}"
+        cv2.putText(output, label, (bbox.x, max(20, bbox.y - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+
+    # Detection count in top-left
+    cv2.putText(
+        output,
+        f"Detections: {len(detections)}",
+        (30, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.2,
+        (0, 255, 0),
+        3,
+        lineType=cv2.LINE_AA,
+    )
+    return output
+
+
 def ensure_output_dir(path_str: str) -> None:
     Path(path_str).parent.mkdir(parents=True, exist_ok=True)
 
@@ -681,7 +797,14 @@ def parse_args():
         help="Tipo di configurazione da utilizzare",
     )
 
+    parser.add_argument(
+        "--no-windows",
+        action="store_true",
+        help="Disable all display windows (headless)",
+    )
+
     return parser.parse_args()
+
 
 
 def build_config(view: str):
@@ -700,6 +823,9 @@ def main() -> None:
     color_filter = ColorFilter(ColorFilterConfig()) 
     pipeline = TeamDetectionPipeline(config, color_filter)
 
+    # Global display flag derived from CLI
+    display_enabled = not getattr(args, "no_windows", False)
+
     cap = cv2.VideoCapture(config.video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Errore apertura video: {config.video_path}")
@@ -710,10 +836,10 @@ def main() -> None:
 
     ensure_output_dir(config.output_path)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    is_color = not config.output_mask_only
-    writer = cv2.VideoWriter(config.output_path, fourcc, fps, (width, height), is_color)
+    # Always write color frames with detection overlays
+    writer = cv2.VideoWriter(config.output_path, fourcc, fps, (width, height), True)
 
-    if config.show_debug:
+    if config.show_debug and display_enabled:
         setup_windows(config.show_color_debug)
 
     try:
@@ -724,13 +850,23 @@ def main() -> None:
 
             detections = pipeline.process_frame(frame)
 
+            # Update metrics only on synchronized label frames.
+            # The video is 25 FPS while GT labels were extracted at 5 FPS
+            # (one label file every 5 video frames). Map the current
+            # video frame index to the 1-based Roboflow index using:
+            # rf_index = (video_frame_idx // 5) + 1
+            video_frame_idx = pipeline.frame_id - 1
+            if (video_frame_idx % 5) == 0:
+                rf_index = (video_frame_idx // 5) + 1
+                pipeline._update_metrics(detections, frame.shape[:2], rf_index=rf_index)
+
             # Grab merged-blob and YOLO masks debug info then reset
             merged_blobs = getattr(pipeline, '_merged_debug', [])
             yolo_masks = getattr(pipeline, '_yolo_masks_debug', [])
             pipeline._merged_debug = []
             pipeline._yolo_masks_debug = []
 
-            if config.show_debug:
+            if config.show_debug and display_enabled:
                 detection_frame = draw_detections(
                     frame, detections, pipeline.roi_points,
                     merged_blobs=merged_blobs,
@@ -748,14 +884,15 @@ def main() -> None:
                 if cv2.waitKey(30) == 27:
                     break
 
-            frame_to_save = pipeline.debug_data.fg_mask_final
-            if not config.output_mask_only:
-                frame_to_save = draw_detections(frame, detections, pipeline.roi_points)
+            # Save clean frame: only green BBox + detection count (no MERGED / YOLO overlays)
+            frame_to_save = draw_detections_for_video(frame, detections, pipeline.roi_points)
             writer.write(frame_to_save)
     finally:
         cap.release()
         writer.release()
         cv2.destroyAllWindows()
+        # Print final metrics report
+        pipeline._final_report()
 
     print(f"Output salvato in: {config.output_path}")
 

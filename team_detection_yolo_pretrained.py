@@ -15,6 +15,7 @@ import argparse
 import cv2
 import numpy as np
 from ultralytics import YOLO
+from evaluation_utils import load_ground_truth_boxes, match_detections_to_ground_truth, print_detection_report
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +234,7 @@ def parse_args():
         help="Soglia di confidenza YOLO (default: 0.35)",
     )
     parser.add_argument(
-        "--no-display",
+        "--no-windows",
         action="store_true",
         help="Disattiva la visualizzazione a schermo",
     )
@@ -257,7 +258,7 @@ def main() -> None:
 
     if args.conf is not None:
         config.yolo_conf_threshold = args.conf
-    if args.no_display:
+    if args.no_windows:
         config.show_debug = False
 
     detector = YoloPlayerDetector(
@@ -266,6 +267,20 @@ def main() -> None:
         imgsz=config.yolo_imgsz,
         iou_threshold=config.yolo_iou_threshold,
     )
+
+    gt_dir = str(Path(__file__).resolve().parent / "dataset" / "labels")
+    if isinstance(config, FrontalViewConfig):
+        gt_prefix = "out13"
+    elif isinstance(config, LeftViewConfig):
+        gt_prefix = "out4"
+    elif isinstance(config, RightViewConfig):
+        gt_prefix = "out2"
+    else:
+        gt_prefix = ""
+
+    total_tp = 0
+    total_fp = 0
+    total_fn = 0
 
     # Maschera ROI
     roi_np = np.array(config.roi_points, dtype=np.int32)
@@ -308,6 +323,20 @@ def main() -> None:
                 if cv2.waitKey(1) == 27:  # ESC per uscire
                     break
 
+            if frame_count % 5 == 0:
+                rf_index = (frame_count // 5) + 1
+                gt_boxes = load_ground_truth_boxes(
+                    gt_dir,
+                    gt_prefix,
+                    rf_index,
+                    frame.shape[:2],
+                )
+                det_boxes = [tuple(box.tolist()) for box in boxes]
+                tp, fp, fn = match_detections_to_ground_truth(det_boxes, gt_boxes)
+                total_tp += tp
+                total_fp += fp
+                total_fn += fn
+
             frame_count += 1
             if frame_count % 100 == 0:
                 print(f"[INFO] Frame {frame_count} – Giocatori rilevati: {len(boxes)}")
@@ -316,6 +345,7 @@ def main() -> None:
         writer.release()
         cv2.destroyAllWindows()
 
+    print_detection_report(total_tp, total_fp, total_fn)
     print(f"[DONE] {frame_count} frame elaborati. Output: {config.output_path}")
 
 

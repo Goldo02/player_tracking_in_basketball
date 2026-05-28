@@ -1,10 +1,11 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
-
+import argparse
 import cv2
 import numpy as np
 from ultralytics import YOLO
+from evaluation_utils import load_ground_truth_boxes, match_detections_to_ground_truth, print_detection_report
 
 
 @dataclass
@@ -56,6 +57,8 @@ class BallDetectionConfig:
 
 
 class YoloBallDetectionPipeline:
+    BALL_CLASS_ID = 0
+
     def __init__(self, config: BallDetectionConfig):
         self.config = config
         self.model = YOLO(config.model_path)
@@ -76,11 +79,14 @@ class YoloBallDetectionPipeline:
         if len(result.boxes) == 0:
             return []
 
+        classes = result.boxes.cls.cpu().numpy().astype(int) if result.boxes.cls is not None else np.zeros(len(result.boxes), dtype=int)
         boxes = result.boxes.xyxy.cpu().numpy().astype(int)
         confidences = result.boxes.conf.cpu().numpy()
         detections: List[BallDetection] = []
 
-        for box, confidence in zip(boxes, confidences):
+        for cls_id, box, confidence in zip(classes, boxes, confidences):
+            if cls_id != self.BALL_CLASS_ID:
+                continue
             x1, y1, x2, y2 = box.tolist()
             detections.append(
                 BallDetection(
@@ -147,10 +153,31 @@ def setup_window(window_name: str, window_size: Tuple[int, int]) -> None:
     cv2.resizeWindow(window_name, *window_size)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="YOLOv8 ball detection pipeline")
+    parser.add_argument(
+        "--no-windows",
+        action="store_true",
+        help="Disable all OpenCV display windows (headless mode)",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     config = BallDetectionConfig()
     pipeline = YoloBallDetectionPipeline(config)
     views = config.get_views()
+
+    gt_dir = str(Path(__file__).resolve().parent / "dataset" / "labels")
+    view_prefixes = [
+        "out4" if view.name == "Left" else
+        "out13" if view.name == "Frontal" else
+        "out2"
+        for view in views
+    ]
+    metrics = [{"tp": 0, "fp": 0, "fn": 0} for _ in views]
+    frame_indices = [0 for _ in views]
 
     # Open all video captures
     caps: List[cv2.VideoCapture] = []
@@ -175,6 +202,9 @@ def main() -> None:
         )
         writers.append(writer)
 
+    if args.no_windows:
+        config.show_debug = False
+
     if config.show_debug:
         for view in views:
             setup_window(view.name, config.window_size)
@@ -183,7 +213,7 @@ def main() -> None:
         while True:
             all_done = True
 
-            for cap, view, writer in zip(caps, views, writers):
+            for idx, (cap, view, writer) in enumerate(zip(caps, views, writers)):
                 ret, frame = cap.read()
                 if not ret:
                     continue
@@ -192,6 +222,23 @@ def main() -> None:
                 annotated_frame, detections, best_detection = pipeline.process_frame(frame)
                 _draw_view_label(annotated_frame, view.name)
                 writer.write(annotated_frame)
+
+                if frame_indices[idx] % 5 == 0:
+                    rf_index = (frame_indices[idx] // 5) + 1
+                    gt_boxes = load_ground_truth_boxes(
+                        gt_dir,
+                        view_prefixes[idx],
+                        rf_index,
+                        frame.shape[:2],
+                        class_ids=[0],
+                    )
+                    det_boxes = [d.xyxy for d in detections]
+                    tp, fp, fn = match_detections_to_ground_truth(det_boxes, gt_boxes)
+                    metrics[idx]["tp"] += tp
+                    metrics[idx]["fp"] += fp
+                    metrics[idx]["fn"] += fn
+
+                frame_indices[idx] += 1
 
                 if config.show_debug:
                     cv2.imshow(view.name, annotated_frame)
@@ -209,8 +256,10 @@ def main() -> None:
             writer.release()
         cv2.destroyAllWindows()
 
-    for view in views:
+    for idx, view in enumerate(views):
         print(f"Output salvato in: {view.output_path}")
+        print(f"[METRICHE {view.name}] TP={metrics[idx]['tp']} FP={metrics[idx]['fp']} FN={metrics[idx]['fn']}")
+        print_detection_report(metrics[idx]['tp'], metrics[idx]['fp'], metrics[idx]['fn'])
 
 
 if __name__ == "__main__":
