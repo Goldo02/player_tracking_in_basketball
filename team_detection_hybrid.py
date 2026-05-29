@@ -92,8 +92,9 @@ class TeamDetectionConfig:
     yolo_model_path: str = "yolov8n-seg.pt"
     yolo_conf_threshold: float = 0.35
     enable_yolo_refinement: bool = True
-    merged_blob_area_ratio: float = 1.4
-    merged_blob_min_width: int = 90
+    merged_blob_area_ratio: float = 1.8
+    yolo_trigger_min_height: int = 325
+    max_yolo_calls_per_frame: int = 3
     show_yolo_refinement_debug: bool = True
 
 
@@ -558,12 +559,24 @@ class TeamDetectionPipeline:
         bbox.w_expected = w_expected
         # Apply merged blob detection threshold
         threshold = w_expected * self.config.merged_blob_area_ratio
-        if bbox.w > threshold:
+        if bbox.h > self.config.yolo_trigger_min_height or bbox.w > threshold:
             bbox.is_yolo_triggered = True
             return True
         else:
             bbox.is_yolo_triggered = False
             return False
+
+    def _yolo_candidate_priority(self, bbox: BBox) -> float:
+        area_score = float(bbox.area)
+        aspect_ratio_score = 1.0 / (1.0 + abs(bbox.aspect_ratio - 2.2))
+        height_score = bbox.h / max(1.0, float(self.config.yolo_trigger_min_height))
+
+        if bbox.w_expected > 0:
+            width_heuristic_score = bbox.w / max(1.0, bbox.w_expected * self.config.merged_blob_area_ratio)
+        else:
+            width_heuristic_score = 1.0
+
+        return area_score * (1.0 + aspect_ratio_score + width_heuristic_score + height_score)
 
     def _extract_detections(
         self,
@@ -575,6 +588,8 @@ class TeamDetectionPipeline:
         clean_mask = np.zeros_like(fg_mask)
         detections: List[BBox] = []
         temp_yolo_pairs: List[Tuple[BBox, np.ndarray]] = []
+        components: List[Tuple[int, BBox, np.ndarray]] = []
+        yolo_candidates: List[Tuple[float, BBox]] = []
 
         for component_id in range(1, num_labels):
             bbox = self._component_to_bbox(stats, component_id)
@@ -586,9 +601,24 @@ class TeamDetectionPipeline:
             if cv2.countNonZero(overlap) == 0:
                 continue
 
-            # Check for merged blob and attempt YOLO refinement
+            components.append((component_id, bbox, component_mask))
             if (self._yolo_refiner is not None
                     and self._is_potential_merged_blob(bbox, frame.shape[0])):
+                yolo_candidates.append((self._yolo_candidate_priority(bbox), bbox))
+
+        yolo_candidates.sort(key=lambda item: item[0], reverse=True)
+        max_yolo_calls = max(0, self.config.max_yolo_calls_per_frame)
+        selected_yolo_bboxes = {
+            id(bbox)
+            for _, bbox in yolo_candidates[:max_yolo_calls]
+        }
+
+        for component_id, bbox, component_mask in components:
+            bbox.is_yolo_triggered = id(bbox) in selected_yolo_bboxes
+
+            # Check for merged blob and attempt YOLO refinement
+            if (self._yolo_refiner is not None
+                    and bbox.is_yolo_triggered):
                 self.yolo_triggers_in_frame += 1
                 self._yolo_triggered_bboxes_debug.append(bbox)
                 sub_dets, yolo_masks = self._yolo_refiner.refine(frame, bbox)
@@ -720,7 +750,7 @@ def draw_detections(
     yolo_triggered_bboxes: Optional[List[BBox]] = None,
     yolo_masks: Optional[List[np.ndarray]] = None,
     show_refinement_debug: bool = False,
-    merged_blob_area_ratio: float = 1.4,
+    merged_blob_area_ratio: float = 1.8,
     yolo_trigger_count: int = 0,
 ) -> np.ndarray:
     overlay = frame.copy()
