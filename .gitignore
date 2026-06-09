@@ -1,3 +1,7 @@
 dataset/
 tmp_output/
 *.pt
+*.zip
+*.tar.gz
+.codex
+.agents

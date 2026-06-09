@@ -1,0 +1,7 @@
+tracker_type: bytetrack
+track_high_thresh: 0.5    # Alza la soglia per i rilevamenti super-sicuri
+track_low_thresh: 0.1     # Abbassa la soglia per non perdere i giocatori coperti
+new_track_thresh: 0.6     # Alza la soglia per creare un NUOVO ID (evita ID fantasma)
+match_thresh: 0.75         # Soglia IoU per l'associazione tra frame
+track_buffer: 500         # Tiene in memoria un giocatore perso per 90 frame (~3.6 secondi a 25fps)
+fuse_score: True      # Fonde le confidenze di rilevamento e associazione per ID più stabili

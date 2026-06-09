@@ -27,11 +27,16 @@ class ViewConfig:
     video_path: str
     output_path: str
     roi_points: Tuple[Tuple[int, int], ...]
-    yolo_model_path: str = "yolov8n-seg.pt"
+    yolo_model_path: str = "best_persons.pt"
+    show_masks: bool = False
+    person_class_id: int = 1
     yolo_conf_threshold: float = 0.35
     yolo_imgsz: int = 1920           # risoluzione di inferenza (default YOLO: 640)
     yolo_iou_threshold: float = 0.7  # soglia NMS (default YOLO)
     show_debug: bool = True
+    show_assignment_cost_debug: bool = False
+    show_color_name_debug: bool = False
+    show_cut_silhouette_debug: bool = False
 
 
 @dataclass
@@ -79,17 +84,17 @@ class LeftViewConfig(ViewConfig):
 # ---------------------------------------------------------------------------
 
 class YoloPlayerDetector:
-    """Rileva i giocatori (classe 'person') con YOLOv8-seg e restituisce
-       bounding box + maschere di segmentazione."""
-
-    PERSON_CLASS_ID = 0  # COCO class id for "person"
+    """Rileva i giocatori con YOLO e restituisce bounding box + maschere opzionali."""
 
     def __init__(self, model_path: str, conf_threshold: float = 0.35,
-                 imgsz: int = 1920, iou_threshold: float = 0.9):
+                 imgsz: int = 1920, iou_threshold: float = 0.9,
+                 show_masks: bool = True, person_class_id: int = 0):
         self.model = YOLO(model_path)
         self.conf_threshold = conf_threshold
         self.imgsz = imgsz
         self.iou_threshold = iou_threshold
+        self.show_masks = show_masks
+        self.person_class_id = person_class_id
 
     def detect(
         self,
@@ -103,12 +108,12 @@ class YoloPlayerDetector:
         """
         results = self.model(
             frame,
-            verbose=False,
+            verbose=False, # disabilita log dettagliati per ogni frame
             conf=self.conf_threshold,
             imgsz=self.imgsz,
-            iou=self.iou_threshold,
+            iou=self.iou_threshold, 
         )
-        result = results[0]
+        result = results[0] # 0 perché stiamo processando un singolo frame
 
         if result.boxes is None or len(result.boxes) == 0:
             return [], []
@@ -116,7 +121,7 @@ class YoloPlayerDetector:
         classes = result.boxes.cls.cpu().numpy().astype(int)
         boxes = result.boxes.xyxy.cpu().numpy().astype(int)
 
-        has_masks = result.masks is not None and len(result.masks) > 0
+        has_masks = self.show_masks and result.masks is not None and len(result.masks) > 0
         if has_masks:
             raw_masks = result.masks.data.cpu().numpy()  # (N, mask_h, mask_w)
 
@@ -125,9 +130,9 @@ class YoloPlayerDetector:
         out_masks: List[np.ndarray] = []
 
         for idx, (cls_id, box) in enumerate(zip(classes, boxes)):
-            if cls_id != self.PERSON_CLASS_ID:
+            if cls_id != self.person_class_id:  # Ignora classi diverse da "person"
                 continue
-
+            
             x1, y1, x2, y2 = box
             # Controlla che il centro del bbox cada dentro la ROI del campo
             if roi_mask is not None:
@@ -144,8 +149,8 @@ class YoloPlayerDetector:
                         continue
                     if roi_mask[cy, cx] == 0:
                         continue
-
-            # Costruisci la maschera a dimensione frame
+            
+            # Costruisci la maschera a dimensione frame, solo se richiesto
             if has_masks and idx < len(raw_masks):
                 resized = cv2.resize(
                     raw_masks[idx],
@@ -153,20 +158,16 @@ class YoloPlayerDetector:
                     interpolation=cv2.INTER_LINEAR,
                 )
                 mask = (resized > 0.5).astype(np.uint8) * 255
-            else:
-                # Fallback: rettangolo pieno come maschera
+                out_masks.append(mask)
+            elif self.show_masks:
+                # Se il modello non fornisce maschere ma sono richieste, usiamo un rettangolo pieno come fallback
                 mask = np.zeros((fh, fw), dtype=np.uint8)
                 cv2.rectangle(mask, (x1, y1), (x2, y2), 255, -1)
+                out_masks.append(mask)
 
             out_boxes.append(box)
-            out_masks.append(mask)
 
         return out_boxes, out_masks
-
-
-# ---------------------------------------------------------------------------
-#  Overlay drawing
-# ---------------------------------------------------------------------------
 
 def draw_overlay(
     frame: np.ndarray,
@@ -197,8 +198,8 @@ def draw_overlay(
 
     # 3. Bounding box
     for box in boxes:
-        x1, y1, x2, y2 = box
-        cv2.rectangle(output, (int(x1), int(y1)), (int(x2), int(y2)), bbox_color, bbox_thickness)
+        x1, y1, x2, y2 = map(int, box)
+        cv2.rectangle(output, (x1, y1), (x2, y2), bbox_color, bbox_thickness)
 
     # Info conteggio
     cv2.putText(
@@ -234,6 +235,11 @@ def parse_args():
         help="Soglia di confidenza YOLO (default: 0.35)",
     )
     parser.add_argument(
+        "--pre-trained",
+        action="store_true",
+        help="Usa il modello YOLOv8n-seg pre-addestrato e mostra le maschere",
+    )
+    parser.add_argument(
         "--no-windows",
         action="store_true",
         help="Disattiva la visualizzazione a schermo",
@@ -256,6 +262,15 @@ def main() -> None:
     args = parse_args()
     config = build_config(args.view)
 
+    if args.pre_trained:
+        config.yolo_model_path = "yolov8n-seg.pt"
+        config.show_masks = True
+        config.person_class_id = 0
+    else:
+        config.yolo_model_path = "best_persons.pt"
+        config.show_masks = False
+        config.person_class_id = 1
+
     if args.conf is not None:
         config.yolo_conf_threshold = args.conf
     if args.no_windows:
@@ -266,6 +281,8 @@ def main() -> None:
         conf_threshold=config.yolo_conf_threshold,
         imgsz=config.yolo_imgsz,
         iou_threshold=config.yolo_iou_threshold,
+        show_masks=config.show_masks,
+        person_class_id=config.person_class_id,
     )
 
     gt_dir = str(Path(__file__).resolve().parent / "dataset" / "labels")
@@ -298,7 +315,9 @@ def main() -> None:
     cv2.fillPoly(roi_mask, [roi_np], 255)
 
     # Writer
-    Path(config.output_path).parent.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(config.output_path).parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(config.output_path, fourcc, fps, (width, height), True)
 

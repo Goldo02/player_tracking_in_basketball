@@ -11,9 +11,9 @@ from evaluation_utils import load_ground_truth_boxes, match_detections_to_ground
 @dataclass
 class BallDetection:
     x1: int
-    y1: int
+    y1: int # Coordinate del punto in alto a sinistra del bounding box
     x2: int
-    y2: int
+    y2: int # Coordinate del punto in basso a destra del bounding box
     score: float
 
     @property
@@ -31,7 +31,7 @@ class CameraView:
 
 @dataclass
 class BallDetectionConfig:
-    model_path: str = "./best.pt"
+    model_path: str = "./best_ball.pt"
     show_debug: bool = True
     window_name: str = "YOLOv8 Inference"
     window_size: Tuple[int, int] = (800, 450)
@@ -221,7 +221,7 @@ def main() -> None:
                 all_done = False
                 annotated_frame, detections, best_detection = pipeline.process_frame(frame)
                 _draw_view_label(annotated_frame, view.name)
-                writer.write(annotated_frame)
+                writer.write(annotated_frame) # Salva il frame annotato (con bb) nel video di output sostituendo il frame originale
 
                 if frame_indices[idx] % 5 == 0:
                     rf_index = (frame_indices[idx] // 5) + 1

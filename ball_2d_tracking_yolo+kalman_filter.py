@@ -1,10 +1,12 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+import argparse
 
 import cv2
 import numpy as np
 
+from evaluation_utils import BallTrackingEvaluator
 from yolo_ball_detection import BallDetection, BallDetectionConfig, YoloBallDetectionPipeline
 
 
@@ -143,12 +145,12 @@ class BallKalmanTracker:
         velocity: Optional[Tuple[float, float]] = None,
     ) -> None:
         center_x, center_y = self._detection_center(detection)
-        velocity_x, velocity_y = velocity if velocity is not None else (0.0, 0.0)
-        self.kalman.statePost = np.array(
+        velocity_x, velocity_y = velocity if velocity is not None else (0.0, 0.0) 
+        self.kalman.statePost = np.array( # Stato iniziale del Kalman con posizione centrata sulla detection e velocità stimata (o zero se non disponibile)
             [[center_x], [center_y], [velocity_x], [velocity_y], [0.0], [0.0]],
             dtype=np.float32,
         )
-        self.kalman.statePre = self.kalman.statePost.copy()
+        self.kalman.statePre = self.kalman.statePost.copy() # Copia dello stato post-inizializzazione per evitare che la prima predizione parta da uno stato predefinito errato
         self.is_active = True
         self.missed_frames = 0
         self.last_prediction = (center_x, center_y)
@@ -205,7 +207,7 @@ class BallTrackingPipeline:
         self.bootstrap_detection: Optional[BallDetection] = None
 
     def process_frame(self, frame: np.ndarray) -> Tuple[np.ndarray, List[BallDetection], Optional[TrackedBall]]:
-        detections = self._filter_by_score(self.detector.detect_bboxes(frame))
+        detections = self._filter_by_score(self.detector.detect_bboxes(frame)) # Ottieni tutte le detections e filtra in base alla soglia di confidenza configurata per YOLO
         tracked_ball = self.track_ball(frame, detections)
         annotated_frame = frame.copy()
 
@@ -223,28 +225,28 @@ class BallTrackingPipeline:
 
     def track_ball(self, frame: np.ndarray, detections: List[BallDetection]) -> Optional[TrackedBall]:
         if not self.tracker.is_active:
-            bootstrap_detection = self._select_bootstrap_detection(frame, detections)
-            if bootstrap_detection is None:
+            bootstrap_detection = self._select_bootstrap_detection(frame, detections) # Prende la migliore detection del frame corrente per inizializzare il tracker, se non c'è una detection valida torna None e aspetta il prossimo frame
+            if bootstrap_detection is None: # Non c'è nessuna detection valida per inizializzare il tracker, resetto eventuale detection di bootstrap precedente e aspetto il prossimo frame
                 self.bootstrap_detection = None
                 return None
 
-            if self.bootstrap_detection is None:
+            if self.bootstrap_detection is None: # Non c'è una detection di bootstrap precedente, prendo questa come nuova detection di bootstrap e aspetto il prossimo frame per valutare se è stabile o meno
                 self.bootstrap_detection = bootstrap_detection
                 return TrackedBall(
                     center=self._detection_center(bootstrap_detection),
                     source="yolo_bootstrap",
                     missed_frames=0,
                     detection=bootstrap_detection,
-                    predicted_center=self._detection_center(bootstrap_detection),
+                    predicted_center=self._detection_center(bootstrap_detection), # Inizialmente la posizione predetta è la stessa della detection di bootstrap, poi se rimane stabile e viene usata per inizializzare il tracker questa posizione predetta verrà aggiornata con la stima del Kalman
                     search_radius=self.config.match_distance,
                 )
 
-            bootstrap_distance = self._euclidean_distance(
+            bootstrap_distance = self._euclidean_distance( # Calcola la distanza tra i centri delle due detection di bootstrap (quella precedente e quella corrente) per valutare se la detection è stabile o se è un falso positivo che appare in posizioni molto diverse nei frame consecutivi
                 self._detection_center(self.bootstrap_detection),
                 self._detection_center(bootstrap_detection),
             )
             if bootstrap_distance > self.config.bootstrap_max_distance:
-                self.bootstrap_detection = bootstrap_detection
+                self.bootstrap_detection = bootstrap_detection # La nuova detection di bootstrap è troppo distante da quella precedente, potrebbe essere un falso positivo o un cambiamento improvviso, quindi aggiorno la detection di bootstrap con questa nuova e aspetto il prossimo frame per valutare di nuovo la stabilità
                 return TrackedBall(
                     center=self._detection_center(bootstrap_detection),
                     source="yolo_bootstrap",
@@ -260,22 +262,23 @@ class BallTrackingPipeline:
             center = self.tracker.last_prediction
             return TrackedBall(
                 center=center,
-                source="yolo_init",
+                source="yolo_init", 
                 missed_frames=0,
-                detection=bootstrap_detection,
-                predicted_center=center,
-                search_radius=self._current_search_radius(),
+                detection=bootstrap_detection, # La detection usata per inizializzare il tracker, utile per debug e valutazione, poi nei frame successivi questa detection sarà None perché il tracker funzionerà in modo indipendente dalle detections di YOLO finché non perde il tracciamento
+                predicted_center=center, # Dopo l'inizializzazione del tracker, la posizione predetta è la stessa della detection usata per l'inizializzazione, poi nei frame successivi questa posizione predetta verrà aggiornata con la stima del Kalman che tiene conto anche della velocità stimata
+                search_radius=self._current_search_radius(), 
             )
 
+        # Tracker attivo, cerca di associare le detections correnti alla posizione predetta del tracker usando una distanza dinamica che cresce con i frame mancati, se trova una detection valida la usa per correggere il Kalman e aggiornare la posizione del tracker, altrimenti segna un frame mancato e se supera la soglia di frame mancati disattiva il tracker
         predicted_center = self.tracker.predict()
         search_radius = self._current_search_radius()
-        matched_detection, candidate_distances = self._find_closest_detection(
+        matched_detection, candidate_distances = self._find_closest_detection( # Cerca la detection più vicina alla posizione predetta del tracker entro il raggio di ricerca dinamico
             detections,
             predicted_center,
             search_radius,
         )
 
-        if matched_detection is not None:
+        if matched_detection is not None: # Se c'è una detection che rispetta il gating, correggo il Kalman con quella detection e aggiorno la posizione del tracker, resetto la detection di bootstrap perché ora il tracker è stabilizzato e non ha più bisogno di una detection di bootstrap per inizializzarsi
             corrected_center = self.tracker.correct(matched_detection)
             self.bootstrap_detection = None
             return TrackedBall(
@@ -288,6 +291,7 @@ class BallTrackingPipeline:
                 candidate_distances=candidate_distances,
             )
 
+        # Nessuna detection valida trovata, segna un frame mancato e valuta se il tracker è ancora attivo, se sì ritorna la posizione predetta del Kalman come fallback, altrimenti resetta il tracker e aspetta una nuova detection di bootstrap
         fallback_center = predicted_center
         self.tracker.mark_missed()
         if not self.tracker.is_active or fallback_center is None:
@@ -325,8 +329,8 @@ class BallTrackingPipeline:
     ) -> Tuple[float, float]:
         previous_x, previous_y = self._detection_center(previous_detection)
         current_x, current_y = self._detection_center(current_detection)
-        dt = max(1.0 / self.config.fps, 1e-6)
-        return (
+        dt = max(1.0 / self.config.fps, 1e-6) # Tempo che passa tra un frame all'altro considerando che il video ha 25 fps
+        return ( # Formule per il calcolo della velocità
             (current_x - previous_x) / dt,
             (current_y - previous_y) / dt,
         )
@@ -344,7 +348,7 @@ class BallTrackingPipeline:
         for detection in detections:
             detection_center = self._detection_center(detection)
             distance = self._euclidean_distance(predicted_center, detection_center)
-            if distance <= dynamic_match_distance:
+            if distance <= dynamic_match_distance: 
                 gated_detections.append((distance, detection))
 
         if not gated_detections:
@@ -369,7 +373,7 @@ class BallTrackingPipeline:
 
     @staticmethod
     def _detection_center(detection: BallDetection) -> Tuple[float, float]:
-        center_x = (detection.x1 + detection.x2) / 2.0
+        center_x = (detection.x1 + detection.x2) / 2.0 
         center_y = (detection.y1 + detection.y2) / 2.0
         return center_x, center_y
 
@@ -470,9 +474,10 @@ def setup_window(window_name: str, window_size: Tuple[int, int]) -> None:
     cv2.resizeWindow(window_name, *window_size)
 
 
-def build_camera_runtime(camera_name: str) -> Dict[str, object]:
+def build_camera_runtime(camera_name: str, show_windows: bool = True) -> Dict[str, object]:
     config = BallTrackingConfig.for_camera(camera_name)
     config.window_name = f"2D Ball Tracking - {camera_name}"
+    config.show_debug = show_windows
 
     cap = cv2.VideoCapture(config.video_path)
     if not cap.isOpened():
@@ -483,6 +488,19 @@ def build_camera_runtime(camera_name: str) -> Dict[str, object]:
     fps = cap.get(cv2.CAP_PROP_FPS) or config.fps
     config.fps = fps
     pipeline = BallTrackingPipeline(config)
+
+    label_prefix = {
+        "frontal": "out13",
+        "left": "out4",
+        "right": "out2",
+    }.get(camera_name, "")
+
+    evaluator = BallTrackingEvaluator(
+        labels_dir="./dataset/labels/",
+        label_prefix=label_prefix,
+        class_ids=[0],
+        subsample_rate=5,
+    )
 
     ensure_output_dir(config.output_path)
     writer = cv2.VideoWriter(
@@ -501,20 +519,61 @@ def build_camera_runtime(camera_name: str) -> Dict[str, object]:
         "cap": cap,
         "pipeline": pipeline,
         "writer": writer,
+        "evaluator": evaluator,
+        "frame_idx": 1,
+        "frame_width": width,
+        "frame_height": height,
     }
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="2D ball tracking with YOLO and Kalman")
+    parser.add_argument(
+        "--view",
+        choices=["frontal", "left", "right"],
+        default=None,
+        help="Process only this camera view (default: all three)",
+    )
+    parser.add_argument(
+        "--no-windows",
+        action="store_true",
+        help="Disable display windows during tracking",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="Maximum number of frames to process per camera",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
+
+    views = [args.view] if args.view else ["frontal", "left", "right"]
     camera_runtimes = [
-        build_camera_runtime(camera_name)
-        for camera_name in ("frontal", "left", "right")
+        build_camera_runtime(camera_name, show_windows=not args.no_windows)
+        for camera_name in views
     ]
+
+    max_frames = args.max_frames
+    # Track which camera runtimes are exhausted (no more frames or hit max_frames)
+    done: set[int] = set()
 
     try:
         while True:
-            active_cameras = 0
+            all_done = True
 
-            for runtime in camera_runtimes:
+            for i, runtime in enumerate(camera_runtimes):
+                if i in done:
+                    continue
+
+                # Respect --max-frames limit
+                if max_frames is not None and runtime["frame_idx"] > max_frames:
+                    done.add(i)
+                    continue
+
                 camera_name = runtime["camera_name"]
                 config = runtime["config"]
                 cap = runtime["cap"]
@@ -523,26 +582,38 @@ def main() -> None:
 
                 ret, frame = cap.read()
                 if not ret:
+                    done.add(i)
                     continue
 
-                active_cameras += 1
+                all_done = False
                 annotated_frame, detections, tracked_ball = pipeline.process_frame(frame)
                 writer.write(annotated_frame)
 
+                evaluator = runtime["evaluator"]
+                evaluator.update_position_error(
+                    runtime["frame_idx"],
+                    runtime["frame_width"],
+                    runtime["frame_height"],
+                    tracked_ball,
+                )
+
+                frame_num = runtime["frame_idx"]
+                runtime["frame_idx"] += 1
+
                 if tracked_ball is not None:
                     print(
-                        f"[{camera_name}] "
-                        f"Detections: {len(detections)} | "
-                        f"Source: {tracked_ball.source} | "
+                        f"[{camera_name}] Frame {frame_num:04d} | "
+                        f"Det: {len(detections)} | "
+                        f"Src: {tracked_ball.source} | "
                         f"Missed: {tracked_ball.missed_frames}"
                     )
                 else:
-                    print(f"[{camera_name}] Detections: {len(detections)} | Tracker inactive")
+                    print(f"[{camera_name}] Frame {frame_num:04d} | Det: {len(detections)} | Tracker inactive")
 
                 if config.show_debug:
                     cv2.imshow(config.window_name, annotated_frame)
 
-            if active_cameras == 0:
+            if all_done or len(done) == len(camera_runtimes):
                 break
 
             if any(runtime["config"].show_debug for runtime in camera_runtimes):
@@ -552,10 +623,11 @@ def main() -> None:
         for runtime in camera_runtimes:
             runtime["cap"].release()
             runtime["writer"].release()
-            print(f"[{runtime['camera_name']}] Output salvato in: {runtime['config'].output_path}")
+            print(f"\n[{runtime['camera_name']}] Output salvato in: {runtime['config'].output_path}")
+            runtime["evaluator"].compute_summary()
         cv2.destroyAllWindows()
 
-    print(f"Output salvato in: {config.output_path}")
+    print("\nProcessing completato.")
 
 
 if __name__ == "__main__":
