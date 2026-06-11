@@ -37,6 +37,8 @@ class ViewConfig:
     show_assignment_cost_debug: bool = False
     show_color_name_debug: bool = False
     show_cut_silhouette_debug: bool = False
+    show_botsort_id_debug: bool = True
+    save_frame_similarity_debug: bool = False
 
 
 @dataclass
@@ -229,12 +231,6 @@ def parse_args():
         help="Vista da utilizzare (frontal | left | right)",
     )
     parser.add_argument(
-        "--conf",
-        type=float,
-        default=None,
-        help="Soglia di confidenza YOLO (default: 0.35)",
-    )
-    parser.add_argument(
         "--pre-trained",
         action="store_true",
         help="Usa il modello YOLOv8n-seg pre-addestrato e mostra le maschere",
@@ -271,8 +267,6 @@ def main() -> None:
         config.show_masks = False
         config.person_class_id = 1
 
-    if args.conf is not None:
-        config.yolo_conf_threshold = args.conf
     if args.no_windows:
         config.show_debug = False
 
