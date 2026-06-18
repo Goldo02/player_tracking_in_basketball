@@ -212,6 +212,7 @@ def draw_overlay(
 
         # Determina team label e colori associati
         team_label = slot.team_label if slot is not None else ""
+        team_name = slot.team_name if slot is not None and slot.team_name else team_label
         bbox_col, text_col = _TEAM_COLORS.get(team_label, _DEFAULT_TEAM_COLOR)
         fill_col = _TEAM_FILL_COLORS.get(team_label)
 
@@ -229,14 +230,14 @@ def draw_overlay(
         debug_lines: List[str] = []
 
         # Team badge (sempre in cima)
-        if team_label:
-            debug_lines.append(team_label)
+        if team_name:
+            debug_lines.append(team_name)
 
         if view_config.show_color_name_debug:
             color_name = tracker_config.default_color_name
             if slot is not None and slot.last_color_name:
                 color_name = slot.last_color_name
-            if color_name not in ("", team_label):
+            if color_name not in ("", team_label, team_name):
                 debug_lines.append(color_name)
 
         if view_config.show_assignment_cost_debug:
@@ -280,4 +281,3 @@ def draw_overlay(
             cv2.circle(output, pt2, 4, (0, 165, 255), -1)
 
     return output
-

@@ -18,8 +18,8 @@ from tracking_engine import (
     TrackerConfig,
     YoloPlayerTracker,
     AppearanceEncoder,
+    MobileClipTeamClassifier,
     load_torchreid_feature_extractor,
-    reset_fixed_track_mapping,
     _build_similarity_matrix,
 )
 from tracking_visualization import (
@@ -68,7 +68,7 @@ def parse_args():
     )
     parser.add_argument(
         "--reid-model",
-        default="re-id_trained_model_2.pth.tar",
+        default="./models/re_id_special.pth.tar-30",
         help="Percorso al checkpoint OSNet Re-ID da usare per gli embedding.",
     )
     return parser.parse_args()
@@ -90,9 +90,10 @@ def main() -> None:
     if args.no_windows:
         config.show_debug = False
 
-    tracker_config = TrackerConfig(use_color_identity_fix=config.show_masks)
+    tracker_config = TrackerConfig(use_color_identity_fix=config.show_masks, team_view=args.view)
 
     appearance_encoder = None
+    team_classifier = None
     reid_model_path = Path(args.reid_model)
     if not reid_model_path.is_absolute():
         reid_model_path = Path(__file__).resolve().parent / reid_model_path
@@ -110,6 +111,12 @@ def main() -> None:
     else:
         print(f"[WARN] Checkpoint OSNet non trovato: {reid_model_path}. Verrà usato l'encoder fallback.")
 
+    try:
+        print(f"[INFO] Caricamento MobileCLIP team classifier per vista: {args.view}")
+        team_classifier = MobileClipTeamClassifier(tracker_config=tracker_config)
+    except Exception as exc:
+        print(f"[WARN] Team classifier MobileCLIP disabilitato: {exc}")
+
     # Personalizziamo il percorso dell'output per evidenziare il tracking
     config.output_path = config.output_path.replace("yolo_seg_", "yolo_track_")
 
@@ -124,6 +131,7 @@ def main() -> None:
         tracker_type=args.tracker,
         tracker_config=tracker_config,
         appearance_encoder=appearance_encoder,
+        team_classifier=team_classifier,
     )
 
     # Determina il prefisso delle etichette corretto in base alla vista
@@ -147,7 +155,7 @@ def main() -> None:
 
     # Maschera ROI
     roi_np = np.array(config.roi_points, dtype=np.int32)
-    reset_fixed_track_mapping()
+    tracker.slot_manager.reset()
 
     pbar = tqdm(desc="Processing frames", unit="frame")
 

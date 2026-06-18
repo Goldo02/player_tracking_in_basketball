@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image
 import os
 import argparse
+import functools
 from tqdm import tqdm
 from dataclasses import dataclass
 from typing import Tuple, List, Optional
@@ -13,6 +14,17 @@ from glob import glob
 
 import mobileclip
 from transformers import AutoProcessor, AutoModel
+
+# =========================================================
+# PATCH PER PYTORCH 2.6+ (Risolve l'errore di Unpickling)
+# =========================================================
+try:
+    torch.serialization.add_safe_globals([np._core.multiarray.scalar])
+except AttributeError:
+    pass
+
+# Forza torch.load a fidarsi dei checkpoint locali generati dall'utente
+torch.load = functools.partial(torch.load, weights_only=False)
 
 # =========================================================
 # VIEW CONFIGURATIONS
@@ -29,12 +41,7 @@ class ViewConfig:
 class FrontalViewConfig(ViewConfig):
     video_pattern: str = "*out13.mp4"
     roi_points: Tuple[Tuple[int, int], ...] = (
-        (0, 1295),
-        (0, 1678),
-        (3840, 1678),
-        (3840, 1415),
-        (3115, 1000),
-        (600, 960),
+        (0, 1295), (0, 1678), (3840, 1678), (3840, 1415), (3115, 1000), (600, 960),
     )
     name: str = "frontal"
 
@@ -43,12 +50,7 @@ class FrontalViewConfig(ViewConfig):
 class LeftViewConfig(ViewConfig):
     video_pattern: str = "*out4.mp4"
     roi_points: Tuple[Tuple[int, int], ...] = (
-        (0, 1295),
-        (0, 1678),
-        (3840, 1678),
-        (3840, 1415),
-        (3115, 1000),
-        (600, 960),
+        (0, 1295), (0, 1678), (3840, 1678), (3840, 1415), (3115, 1000), (600, 960),
     )
     name: str = "left"
 
@@ -57,10 +59,7 @@ class LeftViewConfig(ViewConfig):
 class RightViewConfig(ViewConfig):
     video_pattern: str = "*out2.mp4"
     roi_points: Tuple[Tuple[int, int], ...] = (
-        (0, 1000),
-        (3840, 1000),
-        (3840, 1678),
-        (0, 1678),
+        (0, 1000), (3840, 1000), (3840, 1678), (0, 1678),
     )
     name: str = "right"
 
@@ -110,11 +109,27 @@ parser.add_argument(
     help="Passa questo flag solo se vuoi DISABILITARE il salvataggio dei crop"
 )
 
+parser.add_argument(
+    "--max_iou",
+    default=0.15,
+    type=float,
+    help="Soglia massima di IoU/sovrapposizione consentita tra box dello stesso frame. Imposta a 1.0 per DISABILITARE il filtro."
+)
+
+# --- IL NUOVO FLAG SELETTORE ESCLUSIVO ---
+parser.add_argument(
+    "--only_unlabeled", 
+    action="store_true", 
+    help="Se attivo, lo script ignora i video con GT e processa SOLO i video senza label usando YOLO."
+)
+
 args = parser.parse_args()
 
 CAMERA_VIEW = args.view
 MODEL_TYPE = args.model
 SAVE_CROPS = args.save_crops
+MAX_IOU = args.max_iou
+ONLY_UNLABELED = args.only_unlabeled
 
 CONFIG = build_config(CAMERA_VIEW)
 
@@ -123,6 +138,17 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 BASE_OUTPUT_DIR = f"./tmp_output/embeddings/{MODEL_TYPE}/{CAMERA_VIEW}"
 os.makedirs(BASE_OUTPUT_DIR, exist_ok=True)
+
+# Inizializziamo il detector YOLO solo se dobbiamo estrarre dai video unlabeled
+yolo_detector = None
+if ONLY_UNLABELED:
+    try:
+        from team_detection_yolo import YoloPlayerDetector
+        yolo_detector = YoloPlayerDetector(model_path="./best_persons.pt")
+        print("[YOLO MODE] Rilevatore caricato.")
+    except Exception as e:
+        print(f"[ERRORE] Impossibile caricare YoloPlayerDetector: {e}")
+        raise e  # <--- AGGIUNGI QUESTO PER VEDERE IL DETTAGLIO DELL'ERRORE
 
 # =========================================================
 # EMBEDDING MODEL
@@ -159,6 +185,34 @@ else:
 # UTILS
 # =========================================================
 
+def compute_iou(box1: np.ndarray, box2: np.ndarray) -> float:
+    """Calcola l'Intersection over Union (IoU) tra due bounding box."""
+    x1_1, y1_1, x2_1, y2_1 = box1
+    x1_2, y1_2, x2_2, y2_2 = box2
+
+    # Coordinate dell'intersezione
+    xi1 = max(x1_1, x1_2)
+    yi1 = max(y1_1, y1_2)
+    xi2 = min(x2_1, x2_2)
+    yi2 = min(y2_1, y2_2)
+    
+    inter_width = max(0, xi2 - xi1)
+    inter_height = max(0, yi2 - yi1)
+    inter_area = inter_width * inter_height
+
+    if inter_area == 0:
+        return 0.0
+
+    # Aree delle singole box
+    box1_area = (x2_1 - x1_1) * (y2_1 - y1_1)
+    box2_area = (x2_2 - x1_2) * (y2_2 - y1_2)
+
+    # Calcolo dell'unione
+    union_area = box1_area + box2_area - inter_area
+    
+    return float(inter_area / union_area) if union_area > 0 else 0.0
+
+
 def create_roi_mask(height: int, width: int, roi_points: Tuple[Tuple[int, int], ...]) -> np.ndarray:
     roi_np = np.array(roi_points, dtype=np.int32)
     roi_mask = np.zeros((height, width), dtype=np.uint8)
@@ -194,23 +248,17 @@ def crop_center(frame: np.ndarray, box: np.ndarray, zoom_scale: float = 0.6) -> 
     w = x2 - x1
     h = y2 - y1
 
-    # 1. Troviamo il centro esatto della bounding box
     center_x = x1 + (w / 2.0)
     center_y = y1 + (h / 2.0)
 
-    # 2. Vincolo di iscrizione: il lato massimo possibile del quadrato è il lato più corto della box
     max_possible_side = min(w, h)
-    
-    # Applichiamo lo zoom desiderato (minore è il valore, più stretto è lo zoom)
     side_length = max_possible_side * zoom_scale
 
-    # 3. Calcoliamo le coordinate del quadrato attorno al centro
     cx1 = center_x - (side_length / 2.0)
     cx2 = center_x + (side_length / 2.0)
     cy1 = center_y - (side_length / 2.0)
     cy2 = center_y + (side_length / 2.0)
 
-    # 4. Clip di sicurezza finale per non uscire mai dai bordi fisici del video
     img_h, img_w = frame.shape[:2]
     final_cx1 = max(0, int(np.floor(cx1)))
     final_cy1 = max(0, int(np.floor(cy1)))
@@ -276,7 +324,12 @@ def load_yolo_ground_truth(labels_dir: str, video_prefix: str, frame_idx: int, i
 # PROCESS VIDEOS
 # =========================================================
 
-print(f"\nProcessing {CAMERA_VIEW} camera view via Ground Truth labels")
+print(f"\nProcessing {CAMERA_VIEW} camera view")
+if MAX_IOU < 1.0:
+    print(f"Filtro Anti-Sovrapposizione ATTIVO: verranno scartate le box con IoU > {MAX_IOU}")
+else:
+    print("Filtro Anti-Sovrapposizione DISATTIVATO.")
+
 video_files = find_video_files("./dataset", CONFIG.video_pattern)
 
 if not video_files:
@@ -293,12 +346,27 @@ for video_path in video_files:
     filename_clean = os.path.splitext(os.path.basename(video_path))[0] 
     output_name = f"{parent_dir}_{filename_clean}"
 
-    if not os.path.exists(labels_dir):
-        print(f"Warning: labels folder not found in {tracking_dir}, skipping video...")
-        continue
+    has_labels = os.path.exists(labels_dir)
+    
+    # --------------------------------------------------------
+    # LOGICA DI SELEZIONE ESCLUSIVA DEI VIDEO IN BASE AL FLAG
+    # --------------------------------------------------------
+    if ONLY_UNLABELED:
+        # Salta i video che HANNO le label se voglio estrarre solo dagli unlabeled
+        if has_labels:
+            print(f"Skipping {output_name}: ha le label (modalità --only_unlabeled attiva).")
+            continue
+    else:
+        # Salta i video che NON HANNO le label se sono in modalità standard
+        if not has_labels:
+            print(f"Skipping {output_name}: non ha le label (usa --only_unlabeled per processarlo).")
+            continue
 
     print(f"\n{'='*60}")
-    print(f"Processing GT: {os.path.basename(video_path)} (from {parent_dir})")
+    if ONLY_UNLABELED:
+        print(f"Processing VIDEO: {os.path.basename(video_path)} (AUTOMATIC YOLO Mode)")
+    else:
+        print(f"Processing GT: {os.path.basename(video_path)} (Labeled Ground Truth Mode)")
     print(f"{'='*60}")
 
     output_dir = os.path.join(BASE_OUTPUT_DIR, output_name)
@@ -317,7 +385,6 @@ for video_path in video_files:
     roi_mask = create_roi_mask(height, width, CONFIG.roi_points)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    # Liste locali ri-inizializzate ad ogni video per evitare conflitti di scope
     video_embeddings = []
     video_meta = []
     crop_buffer = []
@@ -335,9 +402,37 @@ for video_path in video_files:
             pbar.update(1)
             continue
 
-        gt_detections = load_yolo_ground_truth(labels_dir, filename_clean, frame_id, width, height)
+        # Caricamento delle bounding box in base alla modalità attiva
+        if ONLY_UNLABELED:
+            # Esegui la detection automatica tramite YOLO
+            yolo_results = yolo_detector.detect(frame)
+            raw_detections = []
+            for res in yolo_results:
+                box_np = np.array(res[:4], dtype=int)
+                raw_detections.append((-1, box_np))  # ID classe fittizio a -1
+        else:
+            # Carica le rilevazioni manuali/Ground Truth
+            raw_detections = load_yolo_ground_truth(labels_dir, filename_clean, frame_id, width, height)
 
-        for det_id, (class_id, box) in enumerate(gt_detections):
+        # Filtriamo le box in base alla sovrapposizione reciproca nel frame corrente
+        valid_detections = []
+        for i, (class_id_i, box_i) in enumerate(raw_detections):
+            is_overlapping = False
+            
+            for j, (class_id_j, box_j) in enumerate(raw_detections):
+                if i == j:
+                    continue
+                
+                iou = compute_iou(box_i, box_j)
+                if iou > MAX_IOU:
+                    is_overlapping = True
+                    break
+            
+            if not is_overlapping:
+                valid_detections.append((class_id_i, box_i))
+
+        # Ciclo di estrazione eseguito solo sulle box filtrate
+        for det_id, (class_id, box) in enumerate(valid_detections):
             if not is_detection_in_roi(box, roi_mask):
                 continue
 
@@ -365,12 +460,10 @@ for video_path in video_files:
     pbar.close()
     cap.release()
 
-    # Se un video non ha coordinate valide, passa in modo sicuro al successivo senza sporcare i percorsi su disco
     if len(video_embeddings) == 0:
-        print(f"No valid GT detections found in {output_name}")
+        print(f"No valid detections found in {output_name}")
         continue
 
-    # Conversione e salvataggio isolati per il video corrente
     video_embeddings_np = np.array(video_embeddings)
     
     os.makedirs(output_dir, exist_ok=True)
@@ -383,4 +476,4 @@ for video_path in video_files:
             path = os.path.join(crops_dir, f"f{f_id}_d{d_id}.jpg")
             cv2.imwrite(path, cp)
 
-    print(f"Saved {len(video_embeddings_np)} GT embeddings and crops to {output_dir}")
+    print(f"Saved {len(video_embeddings_np)} embeddings and crops to {output_dir}")

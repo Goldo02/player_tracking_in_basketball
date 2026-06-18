@@ -1,14 +1,23 @@
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
+import joblib
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 import torch
 from torchreid.utils import FeatureExtractor
+
+try:
+    import mobileclip
+except Exception:  # pragma: no cover - optional dependency
+    mobileclip = None
+
+from PIL import Image
 
 from team_detection_yolo import YoloPlayerDetector
 
@@ -40,6 +49,11 @@ class TrackerConfig:
     max_assignment_cost: float = 1.25
     histogram_bins: int = 16
     default_color_name: str = "N/D"
+    team_models_dir: str = "./models"
+    team_view: str = "frontal"
+    mobileclip_model_name: str = "mobileclip_s2"
+    team_vote_window: int = 9
+    team_vote_min_count: int = 3
 
 
 @dataclass
@@ -48,18 +62,21 @@ class SlotState:
 
     slot_id: int
     team_label: str  # "RED", "WHITE", "REFEREE"
+    team_name: Optional[str] = None
     native_track_id: Optional[int] = None
     state: str = "INACTIVE"  # "ACTIVE", "LOST", "INACTIVE"
     last_seen_frame: int = -1
     last_center: Optional[Tuple[float, float]] = None
     last_bbox: Optional[np.ndarray] = None
     last_embedding: Optional[np.ndarray] = None
+    last_color_embedding: Optional[np.ndarray] = None
     last_color_histogram: Optional[np.ndarray] = None
     last_lower_color_histogram: Optional[np.ndarray] = None
     last_color_name: Optional[str] = None
     last_assignment_cost: Optional[float] = None
     color_history: deque = field(default_factory=lambda: deque(maxlen=30))
     lower_color_history: deque = field(default_factory=lambda: deque(maxlen=30))
+    team_history: deque = field(default_factory=lambda: deque(maxlen=9))
     history: deque = field(default_factory=lambda: deque(maxlen=30))
     
     # Nuovi campi Kalman e confidenza
@@ -81,9 +98,13 @@ class DetectionCandidate:
     box: np.ndarray
     center: Tuple[float, float]
     embedding: Optional[np.ndarray]
+    color_embedding: Optional[np.ndarray] = None
     color_histogram: Optional[np.ndarray] = None
     lower_color_histogram: Optional[np.ndarray] = None
     dominant_color_name: Optional[str] = None
+    team_id: Optional[int] = None
+    team_label: Optional[str] = None
+    team_name: Optional[str] = None
     confidence: float = 1.0
 
 
@@ -149,6 +170,93 @@ def load_torchreid_feature_extractor(model_path: Path, device: Optional[str] = N
     return _extract
 
 
+class MobileClipTeamClassifier:
+    """Embeddings MobileCLIP + mapping UMAP/KMeans verso team."""
+
+    TEAM_ID_TO_INTERNAL_LABEL = {0: "RED", 1: "REFEREE", 2: "WHITE"}
+    TEAM_ID_TO_DISPLAY_NAME = {0: "Rossi", 1: "Arbitri", 2: "Bianchi"}
+
+    def __init__(
+        self,
+        tracker_config: Optional[TrackerConfig] = None,
+        device: Optional[str] = None,
+    ):
+        self.config = tracker_config or TrackerConfig()
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.reducer = None
+        self.kmeans = None
+        self.cluster_to_team = None
+        self.model = None
+        self.preprocess = None
+
+        models_dir = Path(self.config.team_models_dir)
+        view = self.config.team_view
+        reducer_path = models_dir / f"umap_reducer_{view}.pkl"
+        kmeans_path = models_dir / f"kmeans_umap_2d_{view}.pkl"
+        mapping_path = models_dir / f"cluster_mapping_umap_2d_{view}.pkl"
+
+        if not reducer_path.exists() or not kmeans_path.exists() or not mapping_path.exists():
+            raise FileNotFoundError(
+                f"Modelli team non trovati per view '{view}' in {models_dir}"
+            )
+
+        os.environ.setdefault("NUMBA_CACHE_DIR", "/tmp/numba_cache")
+        self.reducer = joblib.load(reducer_path)
+        self.kmeans = joblib.load(kmeans_path)
+        self.cluster_to_team = joblib.load(mapping_path)
+
+        if mobileclip is None:
+            raise ImportError("mobileclip non e disponibile nell'ambiente corrente")
+
+        self.model, _, self.preprocess = mobileclip.create_model_and_transforms(
+            self.config.mobileclip_model_name
+        )
+        self.model = self.model.to(self.device).eval()
+
+    @staticmethod
+    def _normalize(embedding: np.ndarray) -> np.ndarray:
+        embedding = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(embedding))
+        if norm <= 1e-12:
+            return embedding
+        return embedding / norm
+
+    def encode_crop(self, crop: np.ndarray) -> Optional[np.ndarray]:
+        if crop is None or crop.size == 0:
+            return None
+
+        if crop.ndim == 2:
+            crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+        elif crop.shape[2] == 4:
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
+
+        crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        image = Image.fromarray(crop_rgb)
+        tensor = self.preprocess(image).unsqueeze(0).to(self.device)
+
+        with torch.no_grad():
+            embedding = self.model.encode_image(tensor)
+            embedding = embedding / embedding.norm(dim=-1, keepdim=True)
+
+        return self._normalize(embedding.cpu().numpy().reshape(-1))
+
+    def predict_from_embedding(self, embedding: np.ndarray) -> Tuple[int, str, str, int]:
+        feat_high_dim = np.atleast_2d(embedding)
+        feat_2d = self.reducer.transform(feat_high_dim)
+        predicted_cluster = int(self.kmeans.predict(feat_2d)[0])
+        team_id = int(self.cluster_to_team[predicted_cluster])
+        internal_label = self.TEAM_ID_TO_INTERNAL_LABEL.get(team_id, "REFEREE")
+        display_name = self.TEAM_ID_TO_DISPLAY_NAME.get(team_id, "Arbitri")
+        return team_id, internal_label, display_name, predicted_cluster
+
+    def predict_crop(self, crop: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[int], Optional[str], Optional[str]]:
+        embedding = self.encode_crop(crop)
+        if embedding is None:
+            return None, None, None, None
+        team_id, internal_label, display_name, _ = self.predict_from_embedding(embedding)
+        return embedding, team_id, internal_label, display_name
+
+
 # ---------------------------------------------------------------------------
 #  Geometry & Mask Utilities
 # ---------------------------------------------------------------------------
@@ -203,6 +311,44 @@ def get_torso_region(
             torso_mask = None
             
     return torso_frame, torso_mask
+
+
+def crop_center_for_team_embedding(
+    frame: np.ndarray,
+    box: np.ndarray,
+    zoom_scale: float = 0.6,
+) -> Optional[np.ndarray]:
+    """Replica il crop usato nel training dei cluster MobileCLIP."""
+    if frame is None or box is None:
+        return None
+
+    x1, y1, x2, y2 = map(float, box)
+    width = x2 - x1
+    height = y2 - y1
+    if width <= 0 or height <= 0:
+        return None
+
+    center_x = x1 + width / 2.0
+    center_y = y1 + height / 2.0
+    side_length = min(width, height) * zoom_scale
+    if side_length <= 0:
+        return None
+
+    crop_x1 = center_x - side_length / 2.0
+    crop_y1 = center_y - side_length / 2.0
+    crop_x2 = center_x + side_length / 2.0
+    crop_y2 = center_y + side_length / 2.0
+
+    frame_h, frame_w = frame.shape[:2]
+    final_x1 = max(0, int(np.floor(crop_x1)))
+    final_y1 = max(0, int(np.floor(crop_y1)))
+    final_x2 = min(frame_w, int(np.ceil(crop_x2)))
+    final_y2 = min(frame_h, int(np.ceil(crop_y2)))
+    if final_x2 <= final_x1 or final_y2 <= final_y1:
+        return None
+
+    crop = frame[final_y1:final_y2, final_x1:final_x2]
+    return crop if crop.size > 0 else None
 
 
 def compute_torso_color_histogram(
@@ -449,19 +595,14 @@ class AppearanceEncoder:
         feature = np.concatenate(features, axis=0)
         return self._normalize(feature)
 
-    def encode(self, frame: np.ndarray, box: np.ndarray) -> Optional[np.ndarray]:
-        x1, y1, x2, y2 = [int(v) for v in box]
-        fh, fw = frame.shape[:2]
-        x1 = max(0, min(x1, fw - 1))
-        y1 = max(0, min(y1, fh - 1))
-        x2 = max(0, min(x2, fw))
-        y2 = max(0, min(y2, fh))
-        if x2 <= x1 or y2 <= y1:
+    def encode_crop(self, crop: np.ndarray) -> Optional[np.ndarray]:
+        if crop is None or crop.size == 0:
             return None
 
-        crop = frame[y1:y2, x1:x2]
-        if crop.size == 0:
-            return None
+        if crop.ndim == 2:
+            crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+        elif crop.shape[2] == 4:
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
 
         if self.feature_extractor is not None:
             try:
@@ -474,6 +615,19 @@ class AppearanceEncoder:
                 pass
 
         return self._fallback_embedding(crop)
+
+    def encode(self, frame: np.ndarray, box: np.ndarray) -> Optional[np.ndarray]:
+        x1, y1, x2, y2 = [int(v) for v in box]
+        fh, fw = frame.shape[:2]
+        x1 = max(0, min(x1, fw - 1))
+        y1 = max(0, min(y1, fh - 1))
+        x2 = max(0, min(x2, fw))
+        y2 = max(0, min(y2, fh))
+        if x2 <= x1 or y2 <= y1:
+            return None
+
+        crop = frame[y1:y2, x1:x2]
+        return self.encode_crop(crop)
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +660,9 @@ class FixedSlotManager:
                 team_label = "WHITE"
             else:
                 team_label = "REFEREE"
-            self.slots[slot_id] = SlotState(slot_id=slot_id, team_label=team_label)
+            slot = SlotState(slot_id=slot_id, team_label=team_label)
+            slot.team_history = deque(maxlen=self.config.team_vote_window)
+            self.slots[slot_id] = slot
 
     @property
     def max_slots(self) -> int:
@@ -526,6 +682,23 @@ class FixedSlotManager:
             for slot in self.slots.values()
             if slot.active_this_frame and len(slot.history) > 0
         }
+
+    def _update_slot_team_vote(self, slot: SlotState, candidate: DetectionCandidate) -> None:
+        if candidate.team_label is None:
+            return
+
+        slot.team_history.append((candidate.team_label, candidate.team_name))
+        label_counts = Counter(label for label, _ in slot.team_history)
+        best_label, best_count = label_counts.most_common(1)[0]
+
+        if best_count < self.config.team_vote_min_count:
+            slot.last_color_name = candidate.team_label
+            return
+
+        names = [name for label, name in slot.team_history if label == best_label and name is not None]
+        slot.team_label = best_label
+        slot.team_name = names[-1] if names else best_label
+        slot.last_color_name = best_label
 
     def _compute_matching_cost(self, candidate: DetectionCandidate, slot: SlotState, frame_diag: float) -> float:
         # 5.3 Hard constraint on team label
@@ -564,15 +737,9 @@ class FixedSlotManager:
             # First frame or uninitialized slot: no motion cost or gating
             euclidean_dist = 0.0
 
-        # 5.4 Color cost (torso HSV histogram)
-        if candidate.color_histogram is not None and slot.last_color_histogram is not None:
-            color_dist = float(
-                cv2.compareHist(
-                    candidate.color_histogram.reshape(-1, 1),
-                    slot.last_color_histogram.reshape(-1, 1),
-                    cv2.HISTCMP_BHATTACHARYYA,
-                )
-            )
+        # 5.4 Color memory cost (MobileCLIP embedding)
+        if candidate.color_embedding is not None and slot.last_color_embedding is not None:
+            color_dist = _cosine_distance(candidate.color_embedding, slot.last_color_embedding)
         else:
             color_dist = 0.0
             
@@ -633,6 +800,7 @@ class FixedSlotManager:
         slot.history.append(candidate.center)
         slot.state = "ACTIVE"
         slot.last_color_name = slot.team_label
+        self._update_slot_team_vote(slot, candidate)
 
         # ------------------------------------------------------------
         # 4. MEMORY UPDATE (soft, trust-weighted EMA)
@@ -658,7 +826,25 @@ class FixedSlotManager:
                 if norm > 1e-12:
                     slot.last_embedding /= norm
 
-        # Color memory
+        # MobileCLIP color memory
+        if candidate.color_embedding is not None:
+            col = candidate.color_embedding
+
+            if slot.last_color_embedding is None:
+                slot.last_color_embedding = col.copy()
+            else:
+                fused = trust * col + (1.0 - trust) * slot.last_color_embedding
+
+                slot.last_color_embedding = (
+                    ema_alpha * slot.last_color_embedding +
+                    (1.0 - ema_alpha) * fused
+                )
+
+                norm = float(np.linalg.norm(slot.last_color_embedding))
+                if norm > 1e-12:
+                    slot.last_color_embedding /= norm
+
+        # Legacy HSV color memory kept as fallback/debug
         if candidate.color_histogram is not None:
             col = candidate.color_histogram
 
@@ -821,7 +1007,8 @@ class YoloPlayerTracker(YoloPlayerDetector):
                  show_masks: bool = True, person_class_id: int = 0,
                  tracker_type: str = "botsort",
                  tracker_config: Optional[TrackerConfig] = None,
-                 appearance_encoder: Optional[AppearanceEncoder] = None):
+                 appearance_encoder: Optional[AppearanceEncoder] = None,
+                 team_classifier: Optional[MobileClipTeamClassifier] = None):
         super().__init__(model_path, conf_threshold, imgsz, iou_threshold, show_masks=show_masks, person_class_id=person_class_id)
         self.tracker_type = tracker_type
         self.tracker_config = tracker_config or TrackerConfig()
@@ -830,6 +1017,7 @@ class YoloPlayerTracker(YoloPlayerDetector):
             self.slot_manager.appearance_encoder = appearance_encoder
         else:
             self.slot_manager.appearance_encoder = AppearanceEncoder(tracker_config=self.tracker_config)
+        self.team_classifier = team_classifier
         # Struttura per tracciare le traiettorie
         self.track_history: Dict[int, deque] = {}
         self.debug_similarity_baseline: Optional[Dict[int, Optional[np.ndarray]]] = None
@@ -935,6 +1123,9 @@ class YoloPlayerTracker(YoloPlayerDetector):
 
             center = (float((x1 + x2) / 2.0), float((y1 + y2) / 2.0))
 
+            crop = frame[max(0, y1):min(fh, y2), max(0, x1):min(fw, x2)]
+            team_crop = crop_center_for_team_embedding(frame, box)
+
             # ------------------------------------------------------------------
             # Embedding Re-ID: legge smooth_feat da BoT-SORT (già calcolato
             # internamente), normalizza e usa come vettore di identità.
@@ -951,11 +1142,27 @@ class YoloPlayerTracker(YoloPlayerDetector):
 
             if embedding is None:
                 # Prima rilevazione della traccia: smooth_feat non ancora pronto.
-                embedding = self.slot_manager.appearance_encoder.encode(frame, box)
+                embedding = self.slot_manager.appearance_encoder.encode_crop(crop)
 
             # Torso HSV per colore squadra
             color_histogram = compute_torso_color_histogram(frame, box, mask)
-            dominant_color_name = classify_torso_team(frame, box, mask)
+            hsv_team_label = classify_torso_team(frame, box, mask)
+            dominant_color_name = hsv_team_label
+            color_embedding: Optional[np.ndarray] = None
+            team_id: Optional[int] = None
+            team_label: Optional[str] = None
+            team_name: Optional[str] = None
+
+            if self.team_classifier is not None:
+                try:
+                    color_embedding, team_id, team_label, team_name = self.team_classifier.predict_crop(team_crop)
+                    if team_label == "WHITE" and hsv_team_label in ("RED", "REFEREE"):
+                        team_label = hsv_team_label
+                        team_name = {"RED": "Rossi", "REFEREE": "Arbitri"}.get(hsv_team_label, team_name)
+                    if team_label is not None:
+                        dominant_color_name = team_label
+                except Exception as exc:
+                    print(f"[WARN] MobileCLIP team prediction failed for track {native_track_id}: {exc}")
 
             frame_candidates.append(
                 DetectionCandidate(
@@ -963,9 +1170,13 @@ class YoloPlayerTracker(YoloPlayerDetector):
                     box=box,
                     center=center,
                     embedding=embedding,
+                    color_embedding=color_embedding,
                     color_histogram=color_histogram,
                     lower_color_histogram=None,
                     dominant_color_name=dominant_color_name,
+                    team_id=team_id,
+                    team_label=team_label,
+                    team_name=team_name,
                     confidence=score,
                 )
             )
@@ -987,4 +1198,3 @@ class YoloPlayerTracker(YoloPlayerDetector):
 
         self.track_history = self.slot_manager.get_active_histories()
         return out_boxes, out_masks, out_ids
-

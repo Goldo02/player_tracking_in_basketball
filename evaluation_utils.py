@@ -297,7 +297,7 @@ class TrackerEvaluator:
         self,
         labels_dir: str = "./dataset/labels/",
         label_prefix: str = "",
-        iou_threshold: float = 0.3,
+        iou_threshold: float = 0.5,
     ):
         try:
             with contextlib.redirect_stderr(io.StringIO()):
