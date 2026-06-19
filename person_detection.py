@@ -27,15 +27,17 @@ class RoiFilter:
             return np.array([], dtype=np.int32)
 
     def filter(self, boxes: List[BoundingBoxDetection]) -> List[BoundingBoxDetection]:
-        """Scarta le box (Detection o Tracking) che non cadono all'interno della maschera."""
+        """Scarta le box la cui base (piedi) non cade all'interno della maschera ROI."""
         if self.roi_polygon.size == 0:
             return boxes
             
         filtered_boxes = []
         for box in boxes:
-            center_x, center_y = box.center
-            point = (float(center_x), float(center_y))
+            # Utilizziamo la property feet definita nella dataclass
+            feet_x, feet_y = box.feet
+            point = (float(feet_x), float(feet_y))
             
+            # cv2.pointPolygonTest: restituisce +1 se dentro, -1 se fuori, 0 se sul bordo
             if cv2.pointPolygonTest(self.roi_polygon, point, False) >= 0:
                 filtered_boxes.append(box)
         return filtered_boxes

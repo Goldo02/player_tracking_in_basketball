@@ -46,5 +46,5 @@ class TrackerEvaluator:
         print("\n--- VALUTAZIONE COMPLETATA ---")
 
 if __name__ == "__main__":
-    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "bytetrack")
+    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort")
     evaluator.evaluate()
