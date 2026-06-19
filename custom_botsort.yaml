@@ -16,5 +16,4 @@ with_reid: True           # ATTIVA LA MEMORIA VISIVA (Estrazione delle feature)
 proximity_thresh: 0.55     # Soglia di vicinanza spaziale per l'assegnazione dell'ID
 appearance_thresh: 0.38   # Soglia di somiglianza visiva della maglia/giocatore
 gating_thresh: 0.35       # Limita l'area di ricerca per il matching visivo
-
-reid_weights: "./re-id_trained_model_2.pth.tar"  # Modello pre-addestrato per l'estrazione delle feature di Re-ID
+# model: "None"          # Disattiva il modello Re-ID (se non si vuole usare la memoria visiva)

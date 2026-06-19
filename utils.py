@@ -1,0 +1,66 @@
+import cv2
+import numpy as np
+from dataclasses import dataclass
+from typing import List 
+
+@dataclass
+class BoundingBoxDetection:
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    confidence: float
+    class_id: int = 1
+
+    @property
+    def center(self):
+        return ((self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2)
+
+    @property
+    def feet(self):
+        """Restituisce il punto centrale inferiore della bounding box (i piedi)."""
+        return (int((self.x1 + self.x2) / 2), int(self.y2))
+
+# Estensione richiesta per il tracking
+@dataclass
+class BoundingBoxTracking(BoundingBoxDetection):
+    track_id: int = -1
+
+class FrameDrawer:
+    def __init__(self, frame: np.ndarray):
+        self.frame = frame
+
+    def draw_boxes(self, boxes: List[BoundingBoxDetection], color=(0, 255, 0), thickness=2):
+        for box in boxes:
+            cv2.rectangle(
+                self.frame,
+                (int(box.x1), int(box.y1)),
+                (int(box.x2), int(box.y2)),
+                color,
+                thickness,
+            )
+            if isinstance(box, BoundingBoxTracking):
+                label = f"ID: {box.track_id}"
+                cv2.putText(
+                    self.frame, label, (int(box.x1), int(box.y1) - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thickness
+                )
+    
+    def draw_roi(self, roi_polygon: np.ndarray, color=(255, 0, 0), thickness=2):
+        if roi_polygon is None or roi_polygon.size == 0:
+            return
+        pts = roi_polygon.astype(np.int32).reshape((-1, 1, 2))
+        cv2.polylines(self.frame, [pts], isClosed=True, color=color, thickness=thickness)
+
+    def draw_tracking_trail(self, trails: dict, color=(0, 255, 255), thickness=2, max_points=20):
+        for track_id, points in trails.items():
+            if len(points) < 2:
+                continue
+            
+            recent_points = points[-max_points:]
+            pts = np.array(recent_points, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(self.frame, [pts], isClosed=False, color=color, thickness=thickness)
+
+    def get_frame(self) -> np.ndarray:
+        return self.frame
+    
