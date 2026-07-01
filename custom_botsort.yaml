@@ -2,9 +2,10 @@ tracker_type: botsort
 track_high_thresh: 0.45   # Soglia per il primo loop (rilevamenti ad alta confidenza)
 track_low_thresh: 0.1     # Recupera i giocatori quasi totalmente coperti (bassa confidenza)
 new_track_thresh: 0.55     # Evita di creare nuovi ID per "riflessi" o spettatori a bordo campo
-track_buffer: 500          # Tiene in memoria un giocatore perso per 90 frame (~3.6 secondi a 25fps)
+track_buffer: 45          # Tiene in memoria un giocatore perso per 90 frame (~3.6 secondi a 25fps)
 match_thresh: 0.45         # Soglia per l'associazione delle box (IoU)
 new_kf_init_thresh: 0.65   # Soglia per inizializzare un nuovo Kalman Filter (ID più stabili)
+fuse_score: True     # Fonde le confidenze di rilevamento e associazione per ID più stabili
 
 # --- Impostazioni di Global Motion Compensation (GMC) ---
 # Compensazione del movimento della telecamera (fondamentale se la telecamera si muove)
@@ -14,6 +15,6 @@ gmc_method: None          # Disattiva la compensazione del movimento (se la tele
 # --- Impostazioni di Re-Identification (Re-ID) ---
 with_reid: True           # ATTIVA LA MEMORIA VISIVA (Estrazione delle feature)
 proximity_thresh: 0.55     # Soglia di vicinanza spaziale per l'assegnazione dell'ID
-appearance_thresh: 0.38   # Soglia di somiglianza visiva della maglia/giocatore
+appearance_thresh: 0.85   # Soglia di somiglianza visiva della maglia/giocatore
 gating_thresh: 0.35       # Limita l'area di ricerca per il matching visivo
-# model: "None"          # Disattiva il modello Re-ID (se non si vuole usare la memoria visiva)
+model: "./models/yolo26n-reid.onnx"         # Disattiva il modello Re-ID (se non si vuole usare la memoria visiva)

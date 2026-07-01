@@ -25,6 +25,19 @@ class BoundingBoxDetection:
 @dataclass
 class BoundingBoxTracking(BoundingBoxDetection):
     track_id: int = -1
+    
+    @classmethod
+    def from_tracker(cls, t, frame_width, frame_height):
+        """Metodo statico per creare l'oggetto dagli array del tracker."""
+        return cls(
+            x1=float(np.clip(t[0], 0, frame_width)),
+            y1=float(np.clip(t[1], 0, frame_height)),
+            x2=float(np.clip(t[2], 0, frame_width)),
+            y2=float(np.clip(t[3], 0, frame_height)),
+            confidence=float(t[5]),
+            class_id=int(t[6]),
+            track_id=int(t[4])
+        )
 
 class FrameDrawer:
     def __init__(self, frame: np.ndarray):
@@ -45,6 +58,30 @@ class FrameDrawer:
                     self.frame, label, (int(box.x1), int(box.y1) - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thickness
                 )
+    def draw_clusters(self, boxes: List[np.ndarray], cluster_ids: List[int], cluster_colors: dict, alpha=0.4):
+        """
+        Disegna le bounding box con un colore di riempimento trasparente basato sul cluster.
+        
+        Args:
+            boxes: Lista di coordinate [x1, y1, x2, y2]
+            cluster_ids: Lista di ID cluster corrispondenti alle box
+            cluster_colors: Dizionario {cluster_id: (B, G, R)}
+            alpha: Trasparenza dell'overlay (0.0 = invisibile, 1.0 = opaco)
+        """
+        overlay = self.frame.copy()
+        
+        for box, cluster_id in zip(boxes, cluster_ids):
+            if hasattr(box, 'x1'):
+                x1, y1, x2, y2 = map(int, [box.x1, box.y1, box.x2, box.y2])
+            else:
+                x1, y1, x2, y2 = map(int, box)
+            color = cluster_colors.get(cluster_id, (0, 255, 0)) # Default verde
+            
+            # Disegna il rettangolo pieno sull'overlay
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
+            
+        # Applica la fusione alfa per la trasparenza
+        cv2.addWeighted(overlay, alpha, self.frame, 1 - alpha, 0, self.frame)
     
     def draw_roi(self, roi_polygon: np.ndarray, color=(255, 0, 0), thickness=2):
         if roi_polygon is None or roi_polygon.size == 0:

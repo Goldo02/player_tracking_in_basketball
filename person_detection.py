@@ -6,6 +6,7 @@ from ultralytics import YOLO
 from video_utils import VideoProcessor, VideoBuffer
 from utils import BoundingBoxDetection, FrameDrawer
 import os
+from tqdm import tqdm
 
 class RoiFilter:
     def __init__(self, video_name: str):
@@ -46,45 +47,84 @@ class RoiFilter:
         return self.roi_polygon
 
 class YoloPersonDetector:
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, conf_threshold: float = 0.10, iou_threshold: float = 0.7, imgsz: int = 1280):
+        """
+        Inizializza il detector YOLO con parametri ottimizzati per la precisione.
+        
+        :param model_path: Percorso del file .pt
+        :param conf_threshold: Soglia di confidenza (abbassata per rilevare soggetti distanti)
+        :param iou_threshold: Soglia per la NMS (Non-Maximum Suppression)
+        :param imgsz: Dimensione dell'input (aumentata a 1280 per catturare piccoli dettagli)
+        """
         self.model = YOLO(model_path)
-        self.person_class_id = 1 # ID della classe "person" nel modello YOLO
+        self.person_class_id = 1  
+        self.conf_threshold = conf_threshold
+        self.iou_threshold = iou_threshold
+        self.imgsz = imgsz
+    
+    def predict(self, frame: np.ndarray):
+        """Esegue l'inferenza sul frame e ritorna le box rilevate."""
+        results = self.model.predict(
+            frame, 
+            conf=self.conf_threshold,
+            iou=self.iou_threshold,
+            imgsz=self.imgsz,
+            device='cpu',          
+            verbose=False       # Riduce il log inutile nella console
+        )
+        return results[0] # Ritorna il primo risultato, poiché stiamo processando un singolo frame
 
     def detect(self, frame: np.ndarray) -> List[BoundingBoxDetection]:
-        results = self.model(frame)
+        # Esegue l'inferenza con i parametri ottimizzati
+        results = self.model.predict(
+            frame, 
+            conf=self.conf_threshold,
+            iou=self.iou_threshold,
+            imgsz=self.imgsz,
+            device='cpu',          
+            verbose=False       # Riduce il log inutile nella console
+        )
+        
         boxes = []
         for result in results:
             for box in result.boxes:
-                if box.cls == self.person_class_id:
-                    boxes.append(BoundingBoxDetection(*box.xyxy[0], box.conf))
+                # Verifica se la classe predetta corrisponde alla persona
+                if int(box.cls) == self.person_class_id:
+                    # Estrae coordinate e confidenza
+                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                    conf = float(box.conf[0].cpu().numpy())
+                    boxes.append(BoundingBoxDetection(x1, y1, x2, y2, conf))
         return boxes
 
 if __name__ == "__main__":
     video_path = "./dataset/tracking_02/out13.mp4"
     video_filename = os.path.basename(video_path)
     
-    processor = VideoProcessor(video_path)
+    processor = VideoProcessor(video_path, "Detection", True)
     buffer = VideoBuffer("./tmp_output/yolo_detection_result.mp4")
-    detector = YoloPersonDetector("./best_persons.pt")
+    detector = YoloPersonDetector("./models/best_persons.pt")
     roi_filter = RoiFilter(video_filename)
     
-    for idx, frame in processor:
-        frame_drawer = FrameDrawer(frame)
+    total_frames = int(processor.cap.get(cv2.CAP_PROP_FRAME_COUNT)) if hasattr(processor, 'cap') else None
+    with tqdm(total=total_frames, desc="Elaborazione Frame", unit="fr") as pbar:
+        for idx, frame in processor:
+            frame_drawer = FrameDrawer(frame)
 
-        detections = detector.detect(frame)
-        
-        valid_boxes = roi_filter.filter(detections)
-        
-        frame_drawer.draw_boxes(valid_boxes, color=(0, 255, 0), thickness=2)
-        frame_drawer.draw_roi(roi_filter.get_mask(), color=(255, 0, 0), thickness=2)
-
-        drawn_frame = frame_drawer.get_frame()
+            detections = detector.detect(frame)
             
-        buffer.add_frame(drawn_frame)
-        processor.display(drawn_frame)
-        
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+            valid_boxes = roi_filter.filter(detections)
+            
+            frame_drawer.draw_boxes(valid_boxes, color=(0, 255, 0), thickness=2)
+            frame_drawer.draw_roi(roi_filter.get_mask(), color=(255, 0, 0), thickness=2)
+
+            drawn_frame = frame_drawer.get_frame()
+                
+            buffer.add_frame(drawn_frame)
+            processor.display(drawn_frame)
+            
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+            pbar.update(1)
             
     processor.close()
     buffer.save()

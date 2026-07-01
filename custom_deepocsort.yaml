@@ -1,0 +1,26 @@
+# Configurazione per Deep OC-SORT
+tracker_type: deep_ocsort
+track_high_thresh: 0.45
+track_low_thresh: 0.1
+new_track_thresh: 0.55
+track_buffer: 45
+match_thresh: 0.45
+fuse_score: True     # Fonde le confidenze di rilevamento e associazione per ID più stabili
+
+# Parametri specifici di OC-SORT / Deep OC-SORT
+iou_thresh: 0.3            # Soglia IoU per il matching iniziale (tipico per OC-SORT)
+mot20: False               # Imposta a True se stai usando dataset complessi come MOT20
+asso_func: "iou"           # Funzione di associazione standard per OC-SORT
+with_reid: True            # Attiva le feature Re-ID (Deep)
+
+# Filtro di Kalman e parametri di moto
+delta_t: 3                 # Intervallo di tempo per la stima del moto (standard per OC-SORT)
+inertia: 0.2               # Inerzia del movimento (aiuta in caso di incrocio giocatori)
+
+# Global Motion Compensation (GMC)
+gmc_method: None           # Disattiva se la telecamera è fissa
+
+# Parametri Deep (Re-ID)
+proximity_thresh: 0.55
+appearance_thresh: 0.85
+gating_thresh: 0.35

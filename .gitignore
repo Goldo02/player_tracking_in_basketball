@@ -1,7 +1,14 @@
 dataset/
 tmp_output/
+venv_tracking/
+person_evaluation_data/
+deep-person-reid/
 *.pt
+*.onnx
 *.zip
 *.tar.gz
+*.mp4
+*.jpg
+*.png
 .codex
 .agents

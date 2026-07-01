@@ -11,7 +11,7 @@ from video_utils import VideoProcessor
 from person_detection import YoloPersonDetector, RoiFilter
 
 class ReIDWrapper:
-    def __init__(self, weights_path, model_name='osnet_x1_0', device=None):
+    def __init__(self, weights_path, model_name='osnet_x1_0', device="cpu"):
         """
         Inizializza il modello torchreid caricando i pesi personalizzati,
         gestendo le incompatibilità di versione e le dimensioni del classificatore.
