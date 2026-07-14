@@ -39,12 +39,15 @@ class PersonTrackerOnly:
     ):
         self.person_class_id = person_class_id
 
-        # Inizializzazione Tracker BOTSORT
+        # Inizializzazione Tracker (BOTSORT o DeepOCSORT) in base a tracker_type nel file yaml
         with open(tracker_config, 'r') as f:
             config_dict = yaml.safe_load(f)
 
-        # self.tracker = BOTSORT(args=SimpleNamespace(**config_dict))
-        self.tracker = BoTSORT(args=SimpleNamespace(**config_dict))
+        tracker_type = config_dict.get("tracker_type", "botsort")
+        if tracker_type in ("deep_ocsort", "deepocsort"):
+            self.tracker = DeepOCSORT(args=SimpleNamespace(**config_dict))
+        else:
+            self.tracker = BOTSORT(args=SimpleNamespace(**config_dict))
         # Istanziamo l'encoder usando la classe interna
         self.tracker.encoder = self._CustomEncoder()
 
@@ -139,7 +142,9 @@ class PersonTrackerOnly:
                 # Strategia C: Fallback geometrico basato su IoU
                 best_iou = 0.0
                 best_idx = None
-                s_tlbr = strack.tlbr
+                s_tlbr = strack.xyxy if hasattr(strack, "xyxy") else getattr(strack, "tlbr", None)
+                if s_tlbr is None:
+                    continue
                 for idx_det, det in enumerate(detections):
                     xA = max(s_tlbr[0], det.x1)
                     yA = max(s_tlbr[1], det.y1)

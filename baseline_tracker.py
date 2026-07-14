@@ -7,7 +7,12 @@ class YoloPersonTracker:
     def __init__(self, model_path: str, tracker_type: str = "bytetrack", conf_threshold: float = 0.15, iou_threshold: float = 0.7, imgsz: int = 1280):
         self.model = YOLO(model_path)
         self.person_class_id = 1
-        self.tracker_config = "./custom_bytetrack.yaml" if tracker_type.lower() == "bytetrack" else "./custom_botsort.yaml"
+        if tracker_type.lower() == "bytetrack":
+            self.tracker_config = "./custom_bytetrack.yaml"
+        elif tracker_type.lower() == "deepocsort":
+            self.tracker_config = "./custom_deepocsort.yaml"
+        else:
+            self.tracker_config = "./custom_botsort.yaml"
 
         self.conf = conf_threshold
         self.iou = iou_threshold

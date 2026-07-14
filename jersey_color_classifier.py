@@ -7,6 +7,8 @@ from PIL import Image
 from huggingface_hub import hf_hub_download
 import shutil
 import argparse
+from typing import List
+from collections import defaultdict, deque
 from tqdm import tqdm
 
 class JerseyColorClassifier:
@@ -136,6 +138,99 @@ class JerseyColorClassifier:
         feats, _ = self.extract_embeddings_and_crops(frame, bboxes)
         reduced = self.reducer.transform(feats)
         return self.clusterer.predict(reduced)
+
+class JerseyColorClassifierWithMemory:
+    def __init__(self, classifier: JerseyColorClassifier, memory_len: int = 5, interval: int = 5):
+        self.classifier = classifier
+        self.memory_len = memory_len
+        self.history = defaultdict(lambda: deque(maxlen=memory_len))
+        self.last_predictions = {} 
+        self.interval = interval
+        
+        # Inizializziamo i prompt testuali per la classificazione zero-shot
+        self.labels = ["RED", "WHITE", "REF"]
+        self.text_prompts = [
+            "a basketball player wearing a red jersey",
+            "a basketball player wearing a white jersey",
+            "a basketball referee"
+        ]
+        self.text_features = self._encode_text(self.text_prompts)
+
+    def _encode_text(self, prompts):
+        tokenizer = mobileclip.get_tokenizer(self.classifier.model_name)
+        text_tokens = tokenizer(prompts).to(self.classifier.device)
+        with torch.no_grad():
+            text_features = self.classifier.model.encode_text(text_tokens, normalize=True)
+            text_features = text_features / (text_features.norm(dim=-1, keepdim=True) + 1e-6)
+        return text_features
+
+    def classify_tracks(self, idx, frame, tracks: List['BoundingBoxTracking']) -> List[int]:        
+        if not tracks:
+            return []
+            
+        # Se siamo nell'intervallo, eseguiamo l'inferenza
+        if idx % self.interval == 0:
+            predictions = []
+            
+            # Se il classificatore GMM è fitted
+            if self.classifier.is_fitted:
+                pred_ids = self.classifier.classify_person(frame, tracks)
+                for track, pred_id in zip(tracks, pred_ids):
+                    self.history[track.track_id].append(pred_id)
+                    predictions.append(self._get_majority_vote(track.track_id))
+            else:
+                # Altrimenti inferenza zero-shot
+                for track in tracks:
+                    crop = self._get_crop(frame, track)
+                    if crop is None:
+                        pred_id = self.last_predictions.get(track.track_id, 0)
+                    else:
+                        pred_id = self._zero_shot_inference(crop)
+                    
+                    self.history[track.track_id].append(pred_id)
+                    predictions.append(self._get_majority_vote(track.track_id))
+            
+            # Aggiorniamo la cache con le nuove predizioni
+            self.last_predictions = {t.track_id: p for t, p in zip(tracks, predictions)}
+            return predictions
+            
+        else:
+            # Se NON siamo nell'intervallo, restituiamo le predizioni basate sulla cache/storia
+            # Per mantenere coerenza con i track ID attuali
+            return [self.last_predictions.get(t.track_id, 0) for t in tracks]
+
+    def _get_majority_vote(self, track_id):
+        from collections import Counter
+        return Counter(self.history[track_id]).most_common(1)[0][0]
+
+    def _get_crop(self, frame, track):
+        x1, y1, x2, y2 = map(int, [track.x1, track.y1, track.x2, track.y2])
+        h_img, w_img = frame.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w_img, x2), min(h_img, y2)
+        crop = frame[y1:y2, x1:x2]
+        if crop.shape[0] == 0 or crop.shape[1] == 0:
+            return None
+        return crop
+
+    def _zero_shot_inference(self, crop):
+        h, w = crop.shape[:2]
+        size = max(h, w)
+        square = np.zeros((size, size, 3), dtype=np.uint8)
+        pad_y, pad_x = (size - h) // 2, (size - w) // 2
+        square[pad_y:pad_y+h, pad_x:pad_x+w] = crop
+        
+        img_pil = Image.fromarray(cv2.cvtColor(square, cv2.COLOR_BGR2RGB))
+        img_tensor = self.classifier.preprocess(img_pil).unsqueeze(0).to(self.classifier.device)
+        
+        with torch.no_grad():
+            image_feature = self.classifier.model.encode_image(img_tensor, normalize=True)
+            image_feature = image_feature / (image_feature.norm(dim=-1, keepdim=True) + 1e-6)
+            similarity = image_feature @ self.text_features.T
+            return int(similarity.argmax(dim=-1).cpu().item())
+                
+        return predictions
+
 
 if __name__ == "__main__":
     from video_utils import VideoProcessor, VideoBuffer

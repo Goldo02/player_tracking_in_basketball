@@ -89,7 +89,16 @@ if __name__ == "__main__":
     # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "baseline_botsort")
     # evaluator.evaluate()
 
-    # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "basline_bytetrack")
+    # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "baseline_deepocsort")
+    # evaluator.evaluate()
+
+    # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "baseline_bytetrack")
+    # evaluator.evaluate()
+
+    # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_mobileclip")
+    # evaluator.evaluate()
+
+    # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_mobileclip")
     # evaluator.evaluate()
 
     evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_my_reid")
