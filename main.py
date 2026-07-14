@@ -75,7 +75,7 @@ def setup_components(pipeline_name, video_path):
         
     return detector, tracker, re_id_wrapper, jersey_classifier, slot_manager, roi_filter
 
-def main(pipeline="botsort_my_reid", no_display=False, show_team=False, video_path="./dataset/tracking_02/out13.mp4"):
+def main(pipeline="botsort_my_reid", no_display=False, show_team=False, video_path="./dataset/tracking_02/out13.mp4", warmup_steps=3, interval=5):
     # Parsing percorsi
     clip_name = video_path.split(os.sep)[-2]
     sequence_name = os.path.splitext(os.path.basename(video_path))[0]
@@ -93,9 +93,9 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, video_pa
     # Inizializziamo il classificatore di maglia con memoria
     if jersey_classifier is None:
         base_jc = JerseyColorClassifier(device="cuda" if torch.cuda.is_available() else "cpu")
-        memory_jc = JerseyColorClassifierWithMemory(base_jc, memory_len=5, interval=5)
+        memory_jc = JerseyColorClassifierWithMemory(base_jc, memory_len=5, interval=interval, warmup_steps=warmup_steps)
     else:
-        memory_jc = JerseyColorClassifierWithMemory(jersey_classifier, memory_len=5, interval=5)
+        memory_jc = JerseyColorClassifierWithMemory(jersey_classifier, memory_len=5, interval=interval, warmup_steps=warmup_steps)
     
     total_frames = int(processor.cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -135,7 +135,7 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, video_pa
             exporter.add_tracks(idx, final_tracks)
 
             # Classificazione del team condizionata al parametro show_team
-            team_ids = memory_jc.classify_tracks(idx, frame, final_tracks) if show_team else None
+            team_ids = memory_jc.classify_tracks(frame, final_tracks) if show_team else None
             
             drawer = FrameDrawer(frame)
             # Colora internamente le bounding box in maniera trasparente
@@ -159,7 +159,16 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, video_pa
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--show-team", action="store_true", help="Abilita visualizzazione team")
+    parser.add_argument("--no-display", action="store_true", help="Disabilita visualizzazione grafica live")
+    parser.add_argument("--warmup-steps", type=int, default=3, help="Numero di step consecutivi di warmup per ogni ID")
+    parser.add_argument("--interval", type=int, default=5, help="Intervallo di campionamento in steady-state")
     args = parser.parse_args()
     
     # Esempio di chiamata con i parametri di funzione predefiniti
-    main(pipeline="baseline_bytetrack",no_display=False, show_team=args.show_team)
+    main(
+        pipeline="baseline_bytetrack",
+        no_display=args.no_display,
+        show_team=args.show_team,
+        warmup_steps=args.warmup_steps,
+        interval=args.interval
+    )

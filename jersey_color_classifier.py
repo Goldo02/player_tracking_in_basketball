@@ -140,12 +140,14 @@ class JerseyColorClassifier:
         return self.clusterer.predict(reduced)
 
 class JerseyColorClassifierWithMemory:
-    def __init__(self, classifier: JerseyColorClassifier, memory_len: int = 5, interval: int = 5):
+    def __init__(self, classifier: JerseyColorClassifier, memory_len: int = 5, interval: int = 5, warmup_steps: int = 3):
         self.classifier = classifier
         self.memory_len = memory_len
-        self.history = defaultdict(lambda: deque(maxlen=memory_len))
-        self.last_predictions = {} 
         self.interval = interval
+        self.warmup_steps = warmup_steps
+        
+        # Stato interno per ciascun track_id per gestire dinamicamente il ciclo di vita
+        self.track_states = {}
         
         # Inizializziamo i prompt testuali per la classificazione zero-shot
         self.labels = ["RED", "WHITE", "REF"]
@@ -154,7 +156,10 @@ class JerseyColorClassifierWithMemory:
             "a basketball player wearing a white jersey",
             "a basketball referee"
         ]
-        self.text_features = self._encode_text(self.text_prompts)
+        if hasattr(self.classifier, 'model') and self.classifier.model is not None:
+            self.text_features = self._encode_text(self.text_prompts)
+        else:
+            self.text_features = None
 
     def _encode_text(self, prompts):
         tokenizer = mobileclip.get_tokenizer(self.classifier.model_name)
@@ -164,44 +169,104 @@ class JerseyColorClassifierWithMemory:
             text_features = text_features / (text_features.norm(dim=-1, keepdim=True) + 1e-6)
         return text_features
 
-    def classify_tracks(self, idx, frame, tracks: List['BoundingBoxTracking']) -> List[int]:        
+    def _cleanup_states(self, tracks: List['BoundingBoxTracking']):
+        """Rimuove dallo stato interno gli ID che non sono più presenti nel frame corrente."""
+        current_ids = {t.track_id for t in tracks}
+        for tid in list(self.track_states.keys()):
+            if tid not in current_ids:
+                del self.track_states[tid]
+
+    def classify_tracks(self, *args, **kwargs) -> List[int]:
+        """
+        Classifica i track decidendo in modo dinamico e indipendente se effettuare 
+        l'inferenza o usare il valore cache (last_pred) per ciascun track_id.
+        
+        Supporta sia la firma (self, frame, tracks) che la vecchia firma (self, idx, frame, tracks).
+        """
+        if len(args) == 3:
+            frame = args[1]
+            tracks = args[2]
+        elif len(args) == 2:
+            frame = args[0]
+            tracks = args[1]
+        else:
+            frame = kwargs.get('frame')
+            tracks = kwargs.get('tracks')
+            
         if not tracks:
+            self._cleanup_states([])
             return []
             
-        # Se siamo nell'intervallo, eseguiamo l'inferenza
-        if idx % self.interval == 0:
-            predictions = []
+        # 1. Cleanup degli ID non più attivi per prevenire memory leak
+        self._cleanup_states(tracks)
+        
+        # 2. Inizializza gli stati e determina quali tracciati richiedono inferenza
+        tracks_needing_inference = []
+        for track in tracks:
+            tid = track.track_id
+            if tid not in self.track_states:
+                self.track_states[tid] = {
+                    'count': 0,
+                    'history': deque(maxlen=self.memory_len),
+                    'last_pred': None,
+                    'frames_since_inference': 0
+                }
             
-            # Se il classificatore GMM è fitted
-            if self.classifier.is_fitted:
-                pred_ids = self.classifier.classify_person(frame, tracks)
-                for track, pred_id in zip(tracks, pred_ids):
-                    self.history[track.track_id].append(pred_id)
-                    predictions.append(self._get_majority_vote(track.track_id))
+            state = self.track_states[tid]
+            
+            # Warm-up phase vs Steady-state phase
+            if state['count'] < self.warmup_steps:
+                should_infer = True
             else:
-                # Altrimenti inferenza zero-shot
-                for track in tracks:
+                should_infer = (state['frames_since_inference'] >= self.interval)
+                
+            if should_infer:
+                tracks_needing_inference.append(track)
+                
+        # 3. Esegui inferenza per i tracciati selezionati
+        inferred_predictions = {}
+        if tracks_needing_inference:
+            if self.classifier.is_fitted:
+                pred_ids = self.classifier.classify_person(frame, tracks_needing_inference)
+                for track, pred_id in zip(tracks_needing_inference, pred_ids):
+                    inferred_predictions[track.track_id] = pred_id
+            else:
+                for track in tracks_needing_inference:
                     crop = self._get_crop(frame, track)
                     if crop is None:
-                        pred_id = self.last_predictions.get(track.track_id, 0)
+                        # Fallback all'ultima predizione valida o 0
+                        state = self.track_states[track.track_id]
+                        pred_id = state['last_pred'] if state['last_pred'] is not None else 0
                     else:
                         pred_id = self._zero_shot_inference(crop)
+                    inferred_predictions[track.track_id] = pred_id
                     
-                    self.history[track.track_id].append(pred_id)
-                    predictions.append(self._get_majority_vote(track.track_id))
+        # 4. Aggiorna gli stati e raccogli le predizioni finali (majority vote)
+        final_predictions = []
+        for track in tracks:
+            tid = track.track_id
+            state = self.track_states[tid]
             
-            # Aggiorniamo la cache con le nuove predizioni
-            self.last_predictions = {t.track_id: p for t, p in zip(tracks, predictions)}
-            return predictions
+            if track in tracks_needing_inference:
+                pred_id = inferred_predictions[tid]
+                state['history'].append(pred_id)
+                state['last_pred'] = self._get_majority_vote(tid)
+                state['count'] += 1
+                state['frames_since_inference'] = 0
             
-        else:
-            # Se NON siamo nell'intervallo, restituiamo le predizioni basate sulla cache/storia
-            # Per mantenere coerenza con i track ID attuali
-            return [self.last_predictions.get(t.track_id, 0) for t in tracks]
+            state['frames_since_inference'] += 1
+                
+            final_pred = state['last_pred'] if state['last_pred'] is not None else 0
+            final_predictions.append(final_pred)
+            
+        return final_predictions
 
     def _get_majority_vote(self, track_id):
         from collections import Counter
-        return Counter(self.history[track_id]).most_common(1)[0][0]
+        history = self.track_states[track_id]['history']
+        if not history:
+            return 0
+        return Counter(history).most_common(1)[0][0]
 
     def _get_crop(self, frame, track):
         x1, y1, x2, y2 = map(int, [track.x1, track.y1, track.x2, track.y2])
@@ -228,8 +293,6 @@ class JerseyColorClassifierWithMemory:
             image_feature = image_feature / (image_feature.norm(dim=-1, keepdim=True) + 1e-6)
             similarity = image_feature @ self.text_features.T
             return int(similarity.argmax(dim=-1).cpu().item())
-                
-        return predictions
 
 
 if __name__ == "__main__":
