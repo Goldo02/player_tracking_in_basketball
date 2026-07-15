@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 from dataclasses import dataclass
-from typing import List 
+from typing import List, Optional, Dict
 
 @dataclass
 class BoundingBoxDetection:
@@ -43,7 +43,18 @@ class FrameDrawer:
     def __init__(self, frame: np.ndarray):
         self.frame = frame
 
-    def draw_boxes(self, boxes: List[BoundingBoxDetection], color=(0, 255, 0), thickness=2):
+    
+    def draw_boxes(self, boxes: List[BoundingBoxDetection], color=(0, 255, 0), thickness=2,
+                   slot_mapping: Optional[Dict[int, int]] = None, show_slot_raw: bool = False,
+                   show_reassoc: bool = False):
+        """Disegna le box e opzionalmente mostra l'ID dello slot e l'ID raw precedente.
+
+        Args:
+            boxes: liste di BoundingBoxDetection / BoundingBoxTracking
+            slot_mapping: mapping slot_id -> raw_track_id
+            show_slot_raw: se True e slot_mapping fornito, mostra "slot_id (raw raw_id)"
+            show_reassoc: se True mostra in alto a destra una notifica di reassociazione
+        """
         for box in boxes:
             cv2.rectangle(
                 self.frame,
@@ -53,11 +64,32 @@ class FrameDrawer:
                 thickness,
             )
             if isinstance(box, BoundingBoxTracking):
-                label = f"ID: {box.track_id}"
+                if show_slot_raw and slot_mapping and box.track_id in slot_mapping:
+                    raw = slot_mapping[box.track_id]
+                    label = f"ID: {box.track_id} (raw {raw})"
+                else:
+                    label = f"ID: {box.track_id}"
                 cv2.putText(
                     self.frame, label, (int(box.x1), int(box.y1) - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thickness
                 )
+
+        # Se richiesto, mostra un banner in alto a destra
+        if show_reassoc:
+            h, w = self.frame.shape[:2]
+            text = "reassociation by slot manager"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            scale = 0.7
+            thickness_txt = 2
+            (txt_w, txt_h), _ = cv2.getTextSize(text, font, scale, thickness_txt)
+            margin = 10
+            # Rettangolo di sfondo semi-trasparente
+            overlay = self.frame.copy()
+            x1, y1 = w - txt_w - margin * 2, margin
+            x2, y2 = w - margin, margin + txt_h + 8
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 0), -1)
+            cv2.addWeighted(overlay, 0.6, self.frame, 0.4, 0, self.frame)
+            cv2.putText(self.frame, text, (x1 + margin, y1 + txt_h), font, scale, (0, 255, 255), thickness_txt)
     def draw_clusters(self, boxes: List[np.ndarray], cluster_ids: List[int], cluster_colors: dict, alpha=0.4):
         """
         Disegna le bounding box con un colore di riempimento trasparente basato sul cluster.

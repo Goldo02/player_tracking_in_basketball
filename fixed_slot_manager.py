@@ -37,6 +37,10 @@ class BaseSlotManager:
         self.slots = [Slot(i) for i in range(num_slots)]
         self.max_age = max_age
         self.max_emb_memory = max_emb_memory
+        # Flag per abilitare log/annotazioni di reassociazione
+        self.verbose_reassoc = False
+        # Ultimo stato di reassociazione dopo l'ultimo update
+        self.last_reassociation = False
 
     def _get_center(self, bbox):
         return ((bbox.x1 + bbox.x2) / 2, (bbox.y1 + bbox.y2) / 2)
@@ -57,6 +61,8 @@ class BaseSlotManager:
         
         # 1. Mantenimento mapping esistente
         tracked_ids_in_frame = {t.track_id for t in detected_tracks}
+        prev_mapping = {s.slot_id: s.current_track_id for s in self.slots}
+        self.last_reassociation = False
         
         for slot in self.slots:
             if slot.is_active:
@@ -109,10 +115,18 @@ class BaseSlotManager:
                         team_embeddings.get(cand.track_id),
                         self.max_emb_memory
                     )
-                    print(f"Slot {empty_slots[r].slot_id} assegnato a TrackID {cand.track_id}")
+                    if getattr(self, 'verbose_reassoc', False):
+                        print(f"Slot {empty_slots[r].slot_id} assegnato a TrackID {cand.track_id}")
 
         # 3. Rimappatura finale e FILTRO
         final_id_map = {s.current_track_id: s.slot_id for s in self.slots if s.is_active}
+        # Rileva se c'e' stata una reassociazione rispetto al mapping precedente
+        new_mapping = {s.slot_id: s.current_track_id for s in self.slots}
+        for sid, prev_tid in prev_mapping.items():
+            new_tid = new_mapping.get(sid)
+            if prev_tid is not None and new_tid is not None and prev_tid != new_tid:
+                self.last_reassociation = True
+                break
         filtered_tracks = []
         
         for box in detected_tracks:

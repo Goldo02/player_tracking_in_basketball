@@ -176,13 +176,76 @@ class JerseyColorClassifierWithMemory:
             if tid not in current_ids:
                 del self.track_states[tid]
 
-    def classify_tracks(self, *args, **kwargs) -> List[int]:
+    def _get_or_init_state(self, slot_id: int, raw_id: int):
+        """Recupera o inizializza lo stato per lo slot dato.
+
+        Se la raw identity cambia rispetto a quella salvata, viene effettuato un reset completo dello stato.
         """
-        Classifica i track decidendo in modo dinamico e indipendente se effettuare 
-        l'inferenza o usare il valore cache (last_pred) per ciascun track_id.
-        
-        Supporta sia la firma (self, frame, tracks) che la vecchia firma (self, idx, frame, tracks).
+        if slot_id not in self.track_states:
+            self.track_states[slot_id] = {
+                'count': 0,
+                'history': deque(maxlen=self.memory_len),
+                'last_pred': None,
+                'frames_since_inference': 0,
+                'raw_id': raw_id
+            }
+            return self.track_states[slot_id]
+
+        state = self.track_states[slot_id]
+        # Integrity mapping: se l'ID raw è cambiato, reset completo
+        if state.get('raw_id') is not None and raw_id is not None and state['raw_id'] != raw_id:
+            state['count'] = 0
+            state['history'].clear()
+            state['last_pred'] = None
+            state['frames_since_inference'] = 0
+            state['raw_id'] = raw_id
+
+        # Se non era presente raw_id (flow standalone), salvane una copia se disponibile
+        if state.get('raw_id') is None and raw_id is not None:
+            state['raw_id'] = raw_id
+
+        return state
+
+    def _should_infer(self, state: dict) -> bool:
+        """Determina se lo stato corrente richiede inferenza (warmup o intervallo raggiunto)."""
+        if state['count'] < self.warmup_steps:
+            return True
+        return (state['frames_since_inference'] >= self.interval)
+
+    def _run_inference_batch(self, frame, tracks_to_infer: List['BoundingBoxTracking']):
+        """Esegue l'inferenza su un batch di tracce selezionate e ritorna un dict slot_id->pred_id."""
+        results = {}
+        if not tracks_to_infer:
+            return results
+
+        if self.classifier.is_fitted:
+            pred_ids = self.classifier.classify_person(frame, tracks_to_infer)
+            for track, pred_id in zip(tracks_to_infer, pred_ids):
+                results[track.track_id] = int(pred_id)
+        else:
+            for track in tracks_to_infer:
+                crop = self._get_crop(frame, track)
+                state = self.track_states.get(track.track_id)
+                if crop is None:
+                    pred_id = state['last_pred'] if state and state['last_pred'] is not None else 0
+                else:
+                    pred_id = self._zero_shot_inference(crop)
+                results[track.track_id] = int(pred_id)
+
+        return results
+
+    def classify_tracks(self, *args, integrity_map: dict = None, **kwargs) -> List[int]:
         """
+        Facciata pulita per la classificazione delle tracce.
+
+        Signature compatibile con pipelines preesistenti:
+        - (frame, tracks)
+        - (idx, frame, tracks)
+
+        Opzionale: `integrity_map` è un mapping {slot_id: raw_track_id} fornito dallo SlotManager.
+        Quando presente, ogni stato verrà validato e resettato se la raw identity cambia.
+        """
+        # Normalizza argomenti
         if len(args) == 3:
             frame = args[1]
             tracks = args[2]
@@ -192,73 +255,48 @@ class JerseyColorClassifierWithMemory:
         else:
             frame = kwargs.get('frame')
             tracks = kwargs.get('tracks')
-            
+
         if not tracks:
             self._cleanup_states([])
             return []
-            
-        # 1. Cleanup degli ID non più attivi per prevenire memory leak
+
+        # Pulizia degli stati non piu' attivi
         self._cleanup_states(tracks)
-        
-        # 2. Inizializza gli stati e determina quali tracciati richiedono inferenza
+
+        # Preparazione: inizializziamo gli stati e valutiamo chi necessita inferenza
         tracks_needing_inference = []
         for track in tracks:
-            tid = track.track_id
-            if tid not in self.track_states:
-                self.track_states[tid] = {
-                    'count': 0,
-                    'history': deque(maxlen=self.memory_len),
-                    'last_pred': None,
-                    'frames_since_inference': 0
-                }
-            
-            state = self.track_states[tid]
-            
-            # Warm-up phase vs Steady-state phase
-            if state['count'] < self.warmup_steps:
-                should_infer = True
-            else:
-                should_infer = (state['frames_since_inference'] >= self.interval)
-                
-            if should_infer:
+            sid = track.track_id
+            raw_id = None
+            if integrity_map is not None:
+                raw_id = integrity_map.get(sid)
+
+            state = self._get_or_init_state(sid, raw_id)
+
+            if self._should_infer(state):
                 tracks_needing_inference.append(track)
-                
-        # 3. Esegui inferenza per i tracciati selezionati
-        inferred_predictions = {}
-        if tracks_needing_inference:
-            if self.classifier.is_fitted:
-                pred_ids = self.classifier.classify_person(frame, tracks_needing_inference)
-                for track, pred_id in zip(tracks_needing_inference, pred_ids):
-                    inferred_predictions[track.track_id] = pred_id
-            else:
-                for track in tracks_needing_inference:
-                    crop = self._get_crop(frame, track)
-                    if crop is None:
-                        # Fallback all'ultima predizione valida o 0
-                        state = self.track_states[track.track_id]
-                        pred_id = state['last_pred'] if state['last_pred'] is not None else 0
-                    else:
-                        pred_id = self._zero_shot_inference(crop)
-                    inferred_predictions[track.track_id] = pred_id
-                    
-        # 4. Aggiorna gli stati e raccogli le predizioni finali (majority vote)
+
+        # Esegui inferenza in batch per efficienza
+        inferred = self._run_inference_batch(frame, tracks_needing_inference)
+
+        # Aggrega risultati e aggiorna stati (majority vote)
         final_predictions = []
         for track in tracks:
-            tid = track.track_id
-            state = self.track_states[tid]
-            
-            if track in tracks_needing_inference:
-                pred_id = inferred_predictions[tid]
+            sid = track.track_id
+            state = self.track_states[sid]
+
+            if sid in inferred:
+                pred_id = inferred[sid]
                 state['history'].append(pred_id)
-                state['last_pred'] = self._get_majority_vote(tid)
+                state['last_pred'] = self._get_majority_vote(sid)
                 state['count'] += 1
                 state['frames_since_inference'] = 0
-            
+
             state['frames_since_inference'] += 1
-                
+
             final_pred = state['last_pred'] if state['last_pred'] is not None else 0
             final_predictions.append(final_pred)
-            
+
         return final_predictions
 
     def _get_majority_vote(self, track_id):
