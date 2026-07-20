@@ -12,7 +12,7 @@ import mobileclip
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../players')))
 
-from detection import YoloDetector
+from detection import YoloDetector, RTDETRDetector
 from trajectory_manager import TrajectoryManager
 from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
 from video_utils import VideoProcessor, VideoBuffer
@@ -40,7 +40,7 @@ class BallTrackingConfig:
     match_distance: float = 50.0
     match_distance_growth: float = 65.0
     max_search_radius: float = 400.0
-    bootstrap_max_distance: float = 20.0
+    bootstrap_max_distance: float = 30.0
     max_missed_frames: int = 5
     process_noise_scale: float = 2.0
     measurement_noise_scale: float = 0.2
@@ -475,9 +475,11 @@ class BallTracking:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="2D ball tracking with YOLO and Kalman")
+    parser = argparse.ArgumentParser(description="2D ball tracking with YOLO/RT-DETR and Kalman")
     parser.add_argument("--view", choices=["frontal", "left", "right"], default="frontal",
                         help="Camera view to process (default: frontal)")
+    parser.add_argument("--detector", choices=["yolo", "rt-detr"], default="yolo",
+                        help="Object detector to use: 'yolo' or 'rtdetr' (default: yolo)")
     parser.add_argument("--no-display", action="store_true", help="Disable display windows")
     parser.add_argument("--max-frames", type=int, default=None, help="Max frames to process")
     return parser.parse_args()
@@ -493,26 +495,41 @@ def main() -> None:
     _PROJECT_ROOT = os.path.abspath(os.path.join(_SCRIPT_DIR, "../.."))
 
     video_path  = os.path.join(_PROJECT_ROOT, "dataset", "tracking_02", "out13.mp4")
-    output_path = os.path.join(_PROJECT_ROOT, "tmp_output", f"output_ball_tracking_{args.view}.mp4")
-    model_path  = os.path.join(_PROJECT_ROOT, "models", "yolo_ball_detector.pt")
+    output_path = os.path.join(_PROJECT_ROOT, "tmp_output", f"output_ball_tracking_{args.view}_{args.detector}.mp4")
+    
+    # Selezione dinamica del percorso del modello in base al detector scelto
+    if args.detector == "rtdetr":
+        model_path = os.path.join(_PROJECT_ROOT, "models", "rtdetr_ball_detector.pt")
+    else:
+        model_path = os.path.join(_PROJECT_ROOT, "models", "yolo_ball_detector.pt")
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     processor = VideoProcessor(
         video_path=video_path,
-        window_name=f"2D Ball Tracking - {args.view}",
+        window_name=f"2D Ball Tracking ({args.detector.upper()}) - {args.view}",
         show_window=config.show_debug
     )
     config.fps = processor.cap.get(cv2.CAP_PROP_FPS) or config.fps
     buffer = VideoBuffer(output_path, fps=config.fps)
 
-    detector = YoloDetector(
-        model_path=model_path,
-        conf_threshold=config.min_detection_score,
-        imgsz=1280,
-        class_id=0,
-        device=device
-    )
+    # Inizializzazione condizionale del rivelatore
+    if args.detector == "rtdetr":
+        detector = RTDETRDetector(
+            model_path=model_path,
+            conf_threshold=config.min_detection_score,
+            imgsz=640,  
+            class_id=0, 
+            device=device
+        )
+    else:
+        detector = YoloDetector(
+            model_path=model_path,
+            conf_threshold=config.min_detection_score,
+            imgsz=1280,
+            class_id=0,
+            device=device
+        )
 
     ball_tracking = BallTracking(config, device=device)
     trajectory_manager = TrajectoryManager(max_trail_len=100)
