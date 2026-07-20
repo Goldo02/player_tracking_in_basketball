@@ -15,7 +15,7 @@ class JerseyColorClassifier:
     def __init__(self, model_name="mobileclip_s2", device="cpu"):
         self.device = device
         self.model_name = model_name
-        self.models_dir = "./models"
+        self.models_dir = "../../models"
         os.makedirs(self.models_dir, exist_ok=True)
         
         checkpoint_path = os.path.join(self.models_dir, f"{model_name}.pt")
@@ -335,7 +335,7 @@ class JerseyColorClassifierWithMemory:
 
 if __name__ == "__main__":
     from video_utils import VideoProcessor, VideoBuffer
-    from person_detection import YoloPersonDetector, RoiFilter
+    from detection import YoloDetector, RoiFilter
     from utils import FrameDrawer
 
     parser = argparse.ArgumentParser()
@@ -348,7 +348,7 @@ if __name__ == "__main__":
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     jersey_classifier = JerseyColorClassifier(device=device)
-    detector = YoloPersonDetector("./models/best_persons.pt")
+    detector = YoloDetector("./models/yolo_persons_detector.pt")
     roi_filter = RoiFilter(os.path.basename(video_path))
     
     cap_temp = cv2.VideoCapture(video_path)

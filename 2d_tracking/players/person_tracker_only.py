@@ -16,11 +16,11 @@ from ultralytics.engine.results import Boxes
 
 from trajectory_manager import TrajectoryManager
 from evaluation_utils import ResultExporter
-from person_detection import RoiFilter
+from detection import RoiFilter
 from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
 from video_utils import VideoProcessor, VideoBuffer
 from re_id_wrapper import ReIDWrapper
-from person_detection import YoloPersonDetector
+from detection import YoloDetector
 from ultralytics.trackers import DeepOCSORT
 
 class PersonTrackerOnly:

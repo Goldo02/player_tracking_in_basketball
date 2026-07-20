@@ -8,7 +8,7 @@ from typing import List
 # Assicurati che i moduli necessari siano importati correttamente
 from utils import BoundingBoxDetection
 from video_utils import VideoProcessor
-from person_detection import YoloPersonDetector, RoiFilter
+from detection import YoloDetector, RoiFilter
 
 class ReIDWrapper:
     def __init__(self, weights_path, model_name='osnet_x1_0', device="cpu"):
@@ -103,7 +103,7 @@ if __name__ == "__main__":
     video_filename = os.path.basename(video_path)
     
     processor = VideoProcessor(video_path, "Video Processing", False)
-    detector = YoloPersonDetector("./models/best_persons.pt")
+    detector = YoloDetector("./models/yolo_persons_detector.pt")
     roi_filter = RoiFilter(video_filename)
     
     # Inizializzazione della classe wrapper del modello di Re-ID

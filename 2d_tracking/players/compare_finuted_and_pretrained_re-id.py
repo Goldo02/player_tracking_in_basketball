@@ -13,7 +13,7 @@ try:
 except Exception:
 	ort = None
 
-from person_detection import YoloPersonDetector, RoiFilter
+from detection import YoloDetector, RoiFilter
 from video_utils import VideoProcessor
 from re_id_wrapper import ReIDWrapper
 from utils import BoundingBoxDetection
@@ -74,7 +74,7 @@ def process_track(track_dir: str, output_base: str, pretrained_onnx: str, finetu
 	crops_dir = os.path.join(out_dir, "crops")
 	ensure_dir(crops_dir)
 
-	detector = YoloPersonDetector("./models/best_persons.pt")
+	detector = YoloDetector("./models/yolo_persons_detector.pt")
 
 	# prepare ONNX session if available
 	onnx_session = None

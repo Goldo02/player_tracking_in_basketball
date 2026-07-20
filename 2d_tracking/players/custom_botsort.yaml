@@ -17,4 +17,4 @@ with_reid: True           # ATTIVA LA MEMORIA VISIVA (Estrazione delle feature)
 proximity_thresh: 0.55     # Soglia di vicinanza spaziale per l'assegnazione dell'ID
 appearance_thresh: 0.85   # Soglia di somiglianza visiva della maglia/giocatore
 gating_thresh: 0.35       # Limita l'area di ricerca per il matching visivo
-model: "./models/yolo26n-reid.onnx"         # Disattiva il modello Re-ID (se non si vuole usare la memoria visiva)
+model: "../../models/yolo26n-reid.onnx"         # Disattiva il modello Re-ID (se non si vuole usare la memoria visiva)

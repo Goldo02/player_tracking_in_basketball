@@ -1,9 +1,11 @@
 import os
 import cv2
+import sys
 import argparse
 from tqdm import tqdm
 import torch
 
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Import moduli custom
 from video_utils import VideoProcessor, VideoBuffer
@@ -11,7 +13,7 @@ from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
 from trajectory_manager import TrajectoryManager
 from baseline_tracker import YoloPersonTracker
 from evaluation_utils import ResultExporter
-from person_detection import YoloPersonDetector, RoiFilter
+from detection import YoloDetector, RoiFilter
 from re_id_wrapper import ReIDWrapper
 from jersey_color_classifier import JerseyColorClassifier, JerseyColorClassifierWithMemory
 from fixed_slot_manager import (DistanceSlotManager, DistanceOSNETSlotManager, 
@@ -20,7 +22,10 @@ from person_tracker_only import PersonTrackerOnly
 
 def setup_components(pipeline_name, video_path):
     """Inizializza i componenti specifici in base alla pipeline scelta."""
-    detector = YoloPersonDetector("./models/best_persons.pt")
+    detector_path = "../../models/yolo_persons_detector.pt"
+    re_id_path = "../../models/osnet_finetuned.pth.tar"
+
+    detector = YoloDetector(detector_path)
     
     # Inizializza il tracker di default (BoTSORT o DeepOCSORT) in base al prefisso della pipeline scelta
     if "deepocsort" in pipeline_name:
@@ -35,15 +40,15 @@ def setup_components(pipeline_name, video_path):
     
     # 1. Baseline ByteTrack
     if pipeline_name == "baseline_bytetrack":
-        tracker = YoloPersonTracker("./models/best_persons.pt", tracker_type="bytetrack")
+        tracker = YoloPersonTracker(detector_path, tracker_type="bytetrack")
         
     # 2. Baseline BoTSORT (Pre-trained)
     elif pipeline_name == "baseline_botsort":
-        tracker = YoloPersonTracker("./models/best_persons.pt", tracker_type="botsort")
+        tracker = YoloPersonTracker(detector_path, tracker_type="botsort")
         
     # 2b. Baseline DeepOCSORT (Pre-trained)
     elif pipeline_name == "baseline_deepocsort":
-        tracker = YoloPersonTracker("./models/best_persons.pt", tracker_type="deepocsort")
+        tracker = YoloPersonTracker(detector_path, tracker_type="deepocsort")
         
     # 3. BoTSORT / DeepOCSORT + MobileCLIP
     elif pipeline_name == "botsort_mobileclip" or pipeline_name == "deepocsort_mobileclip":
@@ -51,31 +56,31 @@ def setup_components(pipeline_name, video_path):
         
     # 4. BoTSORT + My Re-ID
     elif pipeline_name == "botsort_my_reid" or pipeline_name == "deepocsort_my_reid":
-        re_id_wrapper = ReIDWrapper(weights_path="./models/osnet_finetuned.pth.tar")
+        re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         
     # 5. BoTSORT + My Re-ID + FixedSlot (Distanza)
     elif pipeline_name == "botsort_reid_slot_dist" or pipeline_name == "deepocsort_reid_slot_dist":
-        re_id_wrapper = ReIDWrapper(weights_path="./models/osnet_finetuned.pth.tar")
+        re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceSlotManager(num_slots=12)
 
     # 6. BoTSORT + My Re-ID + FixedSlot (Distanza + OSNET)
     elif pipeline_name == "botsort_reid_slot_dist_osnet":
-        re_id_wrapper = ReIDWrapper(weights_path="./models/osnet_finetuned.pth.tar")
+        re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceOSNETSlotManager(num_slots=12)
 
     # 7. BoTSORT + My Re-ID + FixedSlot (Distanza + Team)
     elif pipeline_name == "botsort_reid_slot_dist_team":
-        re_id_wrapper = ReIDWrapper(weights_path="./models/osnet_finetuned.pth.tar")
+        re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceTeamSlotManager(num_slots=12)
 
     # 8. BoTSORT + My Re-ID + FixedSlot (Full Features)
     elif pipeline_name == "botsort_reid_slot_full":
-        re_id_wrapper = ReIDWrapper(weights_path="./models/osnet_finetuned.pth.tar")
+        re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = FullFeatureSlotManager(num_slots=12)
         
     return detector, tracker, re_id_wrapper, jersey_classifier, slot_manager, roi_filter
 
-def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slot_raw=False, video_path="./dataset/tracking_02/out13.mp4", warmup_steps=3, interval=5):
+def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slot_raw=False, video_path="../../dataset/tracking_02/out13.mp4", warmup_steps=3, interval=5):
     # Parsing percorsi
     clip_name = video_path.split(os.sep)[-2]
     sequence_name = os.path.splitext(os.path.basename(video_path))[0]
@@ -181,7 +186,7 @@ if __name__ == "__main__":
     
     # Esempio di chiamata con i parametri di funzione predefiniti
     main(
-        pipeline="botsort_reid_slot_dist",
+        pipeline="baseline_botsort",
         no_display=args.no_display,
         show_team=args.show_team,
         show_slot_raw=args.show_slot_raw,

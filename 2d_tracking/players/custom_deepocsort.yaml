@@ -24,4 +24,4 @@ gmc_method: None           # Disattiva se la telecamera è fissa
 proximity_thresh: 0.55
 appearance_thresh: 0.85
 gating_thresh: 0.35
-model: "./models/yolo26n-reid.onnx"
+model: "../../models/yolo26n-reid.onnx" 

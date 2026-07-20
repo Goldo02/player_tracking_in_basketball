@@ -1,5 +1,5 @@
 from evaluation_utils import ResultExporter
-from person_detection import RoiFilter 
+from detection import RoiFilter 
 from utils import BoundingBoxTracking, FrameDrawer
 from video_utils import VideoProcessor, VideoBuffer
 import argparse

@@ -7,7 +7,7 @@ import mobileclip
 from tqdm import tqdm
 from PIL import Image
 from video_utils import VideoProcessor, VideoBuffer
-from person_detection import YoloPersonDetector, RoiFilter
+from detection import YoloDetector, RoiFilter
 from utils import FrameDrawer
 
 class SupervisedZeroShotJerseyColorClassifier:
@@ -17,11 +17,11 @@ class SupervisedZeroShotJerseyColorClassifier:
         
         # Gestione checkpoint automatico
         if checkpoint_path is None:
-            checkpoint_path = os.path.join("./models", f"{model_name}.pt")
+            checkpoint_path = os.path.join("../../models", f"{model_name}.pt")
             
         if not os.path.exists(checkpoint_path):
             print(f"🔄 Checkpoint non trovato in {checkpoint_path}. Download automatico da Hugging Face...")
-            os.makedirs("./models", exist_ok=True)
+            os.makedirs("../../models", exist_ok=True)
             parts = model_name.split("_")
             repo_suffix = "-".join([parts[0].replace("mobileclip", "MobileCLIP")] + [p.upper() for p in parts[1:]])
             repo_id = f"apple/{repo_suffix}"
@@ -146,7 +146,7 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     classifier = SupervisedZeroShotJerseyColorClassifier(device=device)
-    detector = YoloPersonDetector("./models/best_persons.pt")
+    detector = YoloDetector("../../models/yolo_persons_detector.pt")
     roi_filter = RoiFilter(os.path.basename(video_path))
     
     processor = VideoProcessor(video_path, show_window=False)
