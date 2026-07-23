@@ -15,7 +15,7 @@ from ultralytics.trackers.bot_sort import BOTSORT
 from ultralytics.engine.results import Boxes
 
 from trajectory_manager import TrajectoryManager
-from evaluation_utils import ResultExporter
+from evaluation_utils import MOTChallengeResultExporter
 from detection import RoiFilter
 from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
 from video_utils import VideoProcessor, VideoBuffer

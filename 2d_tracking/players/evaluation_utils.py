@@ -3,7 +3,7 @@ import glob
 import trackeval
 import argparse
 
-class ResultExporter:
+class MOTChallengeResultExporter:
     def __init__(self):
         self.records = []
         self.gt_frame_counter = 1
@@ -37,7 +37,7 @@ class ResultExporter:
                 f.write(f"{r[0]},{r[1]},{r[2]:.2f},{r[3]:.2f},{r[4]:.2f},{r[5]:.2f},{r[6]:.4f},-1,-1,-1\n")
         print(f"✅ Storico salvato in: {output_txt_path}")
 
-class TrackerEvaluator:
+class MOTChallengeTrackerEvaluator:
     def __init__(self, clip_dir: str, tracker_name: str = "bytetrack"):
         self.clip_dir = clip_dir
         self.tracker_name = tracker_name
@@ -101,16 +101,16 @@ if __name__ == "__main__":
     # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_mobileclip")
     # evaluator.evaluate()
 
-    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_my_reid")
+    evaluator = MOTChallengeTrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_my_reid")
     evaluator.evaluate()
 
-    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_my_reid")
+    evaluator = MOTChallengeTrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_my_reid")
     evaluator.evaluate()
 
-    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_reid_slot_dist")
+    evaluator = MOTChallengeTrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_reid_slot_dist")
     evaluator.evaluate()
 
-    evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_reid_slot_dist")
+    evaluator = MOTChallengeTrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "deepocsort_reid_slot_dist")
     evaluator.evaluate()
 
     # evaluator = TrackerEvaluator("./person_evaluation_data/eval_data_tracking_02", "botsort_reid_slot_dist_osnet")
