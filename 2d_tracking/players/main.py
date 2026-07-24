@@ -4,12 +4,7 @@ import sys
 import argparse
 from tqdm import tqdm
 import torch
-import cv2
 import numpy as np
-import json
-import os
-import torch
-import re
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -26,6 +21,9 @@ from fixed_slot_manager import (DistanceSlotManager, DistanceOSNETSlotManager,
                                 DistanceTeamSlotManager, FullFeatureSlotManager)
 from person_tracker_only import PersonTrackerOnly
 
+# Import della classe per la gestione dell'omografia
+from homography_map import HomographyMap
+
 def setup_components(pipeline_name, video_path):
     """Inizializza i componenti specifici in base alla pipeline scelta."""
     detector_path = "../../models/yolo_persons_detector.pt"
@@ -33,7 +31,7 @@ def setup_components(pipeline_name, video_path):
 
     detector = YoloDetector(detector_path)
     
-    # Inizializza il tracker di default (BoTSORT o DeepOCSORT) in base al prefisso della pipeline scelta
+    # Inizializzazione predefinita del tracker
     if "deepocsort" in pipeline_name:
         tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml")
     else:
@@ -57,15 +55,15 @@ def setup_components(pipeline_name, video_path):
         tracker = YoloPersonTracker(detector_path, tracker_type="deepocsort")
         
     # 3. BoTSORT / DeepOCSORT + MobileCLIP
-    elif pipeline_name == "botsort_mobileclip" or pipeline_name == "deepocsort_mobileclip":
+    elif pipeline_name in ["botsort_mobileclip", "deepocsort_mobileclip"]:
         jersey_classifier = JerseyColorClassifier()
         
     # 4. BoTSORT + My Re-ID
-    elif pipeline_name == "botsort_my_reid" or pipeline_name == "deepocsort_my_reid":
+    elif pipeline_name in ["botsort_my_reid", "deepocsort_my_reid"]:
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         
     # 5. BoTSORT + My Re-ID + FixedSlot (Distanza)
-    elif pipeline_name == "botsort_reid_slot_dist" or pipeline_name == "deepocsort_reid_slot_dist":
+    elif pipeline_name in ["botsort_reid_slot_dist", "deepocsort_reid_slot_dist"]:
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceSlotManager(num_slots=12)
 
@@ -86,35 +84,6 @@ def setup_components(pipeline_name, video_path):
         
     return detector, tracker, re_id_wrapper, jersey_classifier, slot_manager, roi_filter
 
-def load_camera_calibration(video_path):
-    """Carica i parametri di calibrazione corretti in base al video."""
-    basename = os.path.basename(video_path)
-    match = re.search(r'out(\d+)\.mp4', basename)
-    if match:
-        cam_index = match.group(1)
-        calib_path = os.path.join("../../camera_data", f"cam_{cam_index}", "calib", "camera_calib_real.json")
-        if not os.path.exists(calib_path):
-            calib_path = os.path.join("../../camera_data", f"cam_{cam_index}", "calib", "camera_calib.json")
-    else:
-        return None, None, None
-        
-    if os.path.exists(calib_path):
-        with open(calib_path, 'r') as f:
-            calib = json.load(f)
-        mtx = np.array(calib["mtx"], dtype=np.float32)
-        dist = np.array(calib["dist"], dtype=np.float32)
-        return mtx, dist, cam_index
-    return None, None, None
-
-def load_homography_matrix():
-    """Carica la matrice di omografia salvata in precedenza."""
-    h_path = "../../tmp_output/homography_matrix.json"
-    if os.path.exists(h_path):
-        with open(h_path, 'r') as f:
-            data = json.load(f)
-        return np.array(data["homography_matrix"], dtype=np.float32)
-    return None
-
 def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slot_raw=False, video_path="../../dataset/tracking_02/out13.mp4", warmup_steps=3, interval=5):
     # Parsing percorsi
     clip_name = video_path.split(os.sep)[-2]
@@ -129,22 +98,21 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
     
     detector, tracker, re_id_wrapper, jersey_classifier, slot_manager, roi_filter = setup_components(pipeline, video_path)
     
-    # Caricamento calibrazione camera e mappa di undistortion
-    mtx, dist, cam_index = load_camera_calibration(video_path)
-    width = int(processor.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(processor.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    map_x, map_y = None, None
-    if mtx is not None:
-        map_x, map_y = cv2.initUndistortRectifyMap(mtx, dist, None, mtx, (width, height), cv2.CV_32FC1)
-
-    # Caricamento Matrice di Omografia
-    H_matrix = load_homography_matrix()
+    # Inizializzazione della classe HomographyMap e caricamento tramite metodo nativo
+    h_mapper = HomographyMap()
+    view_type = sequence_name.lower()
     
-    # Caricamento immagine pulita del campo dall'alto per la visualizzazione della mappa
-    court_bg_path = "./court.jpg"  # Assicurati che l'immagine pulita/mappa sia in questa posizione
+    try:
+        h_mapper.load_homography_matrices("homography_matrices.json")
+    except FileNotFoundError:
+        print("Attenzione: File delle matrici di omografia non trovato in tmp_output.")
+        h_mapper.homographies = {}
+
+    # Caricamento immagine pulita del campo dall'alto
+    court_bg_path = "./court.jpg"
     court_template = cv2.imread(court_bg_path) if os.path.exists(court_bg_path) else None
 
-    # Inizializziamo il classificatore di maglia con memoria
+    # Inizializzazione classificatore di maglia con memoria
     if jersey_classifier is None:
         base_jc = JerseyColorClassifier(device="cuda" if torch.cuda.is_available() else "cpu")
         memory_jc = JerseyColorClassifierWithMemory(base_jc, memory_len=5, interval=interval, warmup_steps=warmup_steps)
@@ -171,11 +139,20 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
                 team_feats = jersey_classifier.extract_embeddings_and_crops(frame, valid_detections)[0] if jersey_classifier else None
                 
                 tracks = tracker.track(frame, valid_detections, osnet_feats if osnet_feats is not None else team_feats)
+
+            raw_current_track_ids = [t.track_id for t in tracks]
+            
+            # Estrazione unificata degli stati delegata interamente al tracker
+            native_track_states = (
+                tracker.get_all_track_states(include_lost=True)
+                if hasattr(tracker, "get_all_track_states")
+                else tracker.get_track_native_states(include_lost=True) if hasattr(tracker, "get_track_native_states")
+                else {}
+            )
             
             # --- FASE 2: Slot Management ---
             if slot_manager is not None:
-                valid_ids = [t.track_id for t in tracks]
-                preds = tracker.get_track_predictions(valid_ids)
+                preds = tracker.get_track_predictions(raw_current_track_ids) if hasattr(tracker, "get_track_predictions") else {}
                 
                 final_tracks = slot_manager.update(
                     tracks, preds, 
@@ -189,7 +166,7 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
             trails = trajectory_manager.update(final_tracks, idx)
             if idx <= 1:
                 exporter.add_tracks(idx, final_tracks)
-
+                
             integrity_map = None
             if show_slot_raw and slot_manager is not None:
                 integrity_map = {s.slot_id: s.current_track_id for s in slot_manager.slots if s.is_active}
@@ -213,75 +190,68 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
             drawn_frame = drawer.get_frame()
 
             # --- CREAZIONE VISTA AFFIANCATA (MAPPA HOMOGRAPHY) ---
-            if court_template is not None and H_matrix is not None:
+            if court_template is not None and view_type in h_mapper.homographies:
                 court_view = court_template.copy()
+
+                raw_to_display_id = {}
+                if slot_manager is not None:
+                    raw_to_display_id = {
+                        s.current_track_id: s.slot_id
+                        for s in slot_manager.slots
+                        if s.is_active and s.current_track_id is not None
+                    }
+
+                map_points_data = []
+                if native_track_states:
+                    for raw_track_id, state in native_track_states.items():
+                        if slot_manager is not None and raw_track_id not in raw_to_display_id:
+                            continue
+                        foot_x, foot_y = state["feet"]
+                        map_points_data.append({
+                            "track_id": raw_to_display_id.get(raw_track_id, raw_track_id),
+                            "feet": [float(foot_x), float(foot_y)],
+                            "is_predicted": state["is_kalman_prediction"],
+                        })
+                else:
+                    map_points_data = [
+                        {
+                            "track_id": t.track_id,
+                            "feet": [float(t.feet[0]), float(t.feet[1])],
+                            "is_predicted": False,
+                        }
+                        for t in final_tracks
+                    ]
+
+                if map_points_data:
+                    coords_list = [p["feet"] for p in map_points_data]
+                    try:
+                        projected_coords = h_mapper.map_unrectified_points_into_2d_real_world_plane(view_type, coords_list)
+                        
+                        for point_info, proj_pt in zip(map_points_data, projected_coords):
+                            cx, cy = int(proj_pt[0]), int(proj_pt[1])
+                            
+                            if point_info["is_predicted"]:
+                                cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), 1)
+                                cv2.circle(court_view, (cx, cy), 2, (0, 0, 255), -1)
+                                cv2.putText(court_view, f"{point_info['track_id']}*", (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
+                            else:
+                                cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
+                                cv2.putText(court_view, str(point_info['track_id']), (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+                    except Exception as e:
+                        print(f"Errore durante la proiezione dei punti sulla mappa: {e}")
+                        
+                h_f, w_f = drawn_frame.shape[:2]
+                h_c, w_c = court_view.shape[:2]
                 
-                # Otteniamo le predizioni del Kalman filter (posizioni dei piedi previste) se disponibili
-                kalman_preds = {}
-                if hasattr(tracker, 'get_track_predictions'):
-                    valid_ids = [t.track_id for t in final_tracks]
-                    kalman_preds = tracker.get_track_predictions(valid_ids)
-
-                for t in final_tracks:
-                    is_predicted = False
-                    foot_x, foot_y = t.feet
-                    
-                    # Verifichiamo se abbiamo una predizione di Kalman associata a questo ID
-                    if t.track_id in kalman_preds:
-                        pred_x, pred_y = kalman_preds[t.track_id]
-                        
-                        # Calcoliamo la distanza tra la posizione reale dei piedi e la stima di Kalman.
-                        # Se la distanza è significativa (es. > 15 pixel) oppure se il tracker è in modalità di sola predizione,
-                        # consideriamo il punto come predetto.
-                        dist_kalman = np.hypot(foot_x - pred_x, foot_y - pred_y)
-                        
-                        # Se vuoi forzare il controllo sullo stato interno (se supportato dal tracker object sottostante):
-                        tracker_native_obj = getattr(t, 'raw_track', None) # o controllo diretto se disponibile
-                        
-                        # Criterio pratico: se la distanza supera una soglia, significa che il box corrente 
-                        # sta subendo l'inerzia della predizione del Kalman o non è stato associato frescamente.
-                        if dist_kalman > 12.0: 
-                            is_predicted = True
-                            foot_x, foot_y = pred_x, pred_y
-
-                    if map_x is not None and map_y is not None:
-                        pt_reshaped = np.array([[[float(foot_x), float(foot_y)]]], dtype=np.float32)
-                        rect_pt = cv2.undistortPoints(pt_reshaped, mtx, dist, None, mtx)
-                        source_pt = rect_pt
-                    else:
-                        source_pt = np.array([[[float(foot_x), float(foot_y)]]], dtype=np.float32)
-
-                    projected_pt = cv2.perspectiveTransform(source_pt, H_matrix)
-                    cx, cy = int(projected_pt[0][0][0]), int(projected_pt[0][0][1])
-                    
-                    if is_predicted:
-                        # Pallino tratteggiato / vuoto per la predizione
-                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), 1)  # Cerchio esterno vuoto
-                        cv2.circle(court_view, (cx, cy), 2, (0, 0, 255), -1) # Centro minuscolo
-                        cv2.putText(court_view, f"{t.track_id}*", (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
-                    else:
-                        # Pallino pieno standard per detection effettiva
-                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
-                        cv2.putText(court_view, str(t.track_id), (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
-                        
-                h_f, w_f = drawn_frame.shape[:2]   # Altezza e larghezza del video principale
-                h_c, w_c = court_view.shape[:2]   # Altezza e larghezza originali della mappa court.jpg
-                
-                # Scegliamo un'altezza della mappa proporzionalmente più piccola (es. 40% o 50% dell'altezza del video)
-                # oppure basata su una larghezza fissa ridotta, mantenendo bloccato l'aspect ratio (fx = fy)
-                target_height = int(h_f * 0.55)  # Occupa circa la metà dell'altezza verticale del video
+                target_height = int(h_f * 0.55)
                 scale_factor = target_height / h_c
                 target_width = int(w_c * scale_factor)
                 
-                # Ridimensionamento senza distorsioni (interpolazione lineare)
                 court_resized = cv2.resize(court_view, (target_width, target_height), interpolation=cv2.INTER_AREA)
                 
-                # Poiché ora court_resized è più bassa del video principale, per poter fare l'hstack
-                # dobbiamo riempire lo spazio vuoto verticale rimanente con un padding nero (bande nere sotto la mappa)
                 padded_court = np.zeros((h_f, target_width, 3), dtype=np.uint8)
                 padded_court[0:target_height, 0:target_width] = court_resized
                 
-                # Unisci fianco a fianco perfettamente senza deformazioni
                 combined_frame = np.hstack((drawn_frame, padded_court))
             else:
                 combined_frame = drawn_frame
@@ -298,19 +268,21 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--pipeline", type=str, default="baseline_bytetrack", help="Nome della pipeline da eseguire")
     parser.add_argument("--show-team", action="store_true", help="Abilita visualizzazione team")
     parser.add_argument("--no-display", action="store_true", help="Disabilita visualizzazione grafica live")
     parser.add_argument("--show-slot-raw", action="store_true", help="Mostra ID raw insieme agli slot e annota le reassociazioni")
     parser.add_argument("--warmup-steps", type=int, default=3, help="Numero di step consecutivi di warmup per ogni ID")
     parser.add_argument("--interval", type=int, default=5, help="Intervallo di campionamento in steady-state")
+    parser.add_argument("--video-path", type=str, default="../../dataset/tracking_02/out13.mp4", help="Percorso del video da processare")
     args = parser.parse_args()
     
-    # Esempio di chiamata con i parametri di funzione predefiniti
     main(
-        pipeline="baseline_bytetrack",
+        pipeline=args.pipeline,
         no_display=args.no_display,
         show_team=args.show_team,
         show_slot_raw=args.show_slot_raw,
+        video_path=args.video_path,
         warmup_steps=args.warmup_steps,
         interval=args.interval
     )

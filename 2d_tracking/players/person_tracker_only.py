@@ -12,6 +12,7 @@ import torchreid
 import yaml
 from tqdm import tqdm
 from ultralytics.trackers.bot_sort import BOTSORT
+from ultralytics.trackers.basetrack import TrackState
 from ultralytics.engine.results import Boxes
 
 from trajectory_manager import TrajectoryManager
@@ -89,9 +90,49 @@ class PersonTrackerOnly:
                 
         return tracked_boxes
 
-    def get_track_predictions(self, allowed_ids: List[int]) -> Dict[int, Tuple[float, float]]:
+    def _track_state_name(self, strack) -> str:
+        state = getattr(strack, "state", None)
+        if state == TrackState.Tracked:
+            return "Tracked"
+        if state == TrackState.Lost:
+            return "Lost"
+        if state == TrackState.New:
+            return "New"
+        if state == TrackState.Removed:
+            return "Removed"
+        return str(state)
+
+    def _safe_track_geometry(self, strack) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float, float, float]]:
         """
-        Recupera esclusivamente le predizioni spaziali del filtro di Kalman per gli ID forniti.
+        Estrae centro, piedi e bbox dalla geometria nativa del tracker.
+        Per le tracce Lost questa geometria e' la predizione corrente del Kalman.
+        """
+        xyxy = getattr(strack, "xyxy", None)
+        if xyxy is not None:
+            x1, y1, x2, y2 = [float(v) for v in xyxy[:4]]
+            center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+            feet = (center[0], y2)
+            return center, feet, (x1, y1, x2, y2)
+
+        mean = getattr(strack, "mean", None)
+        if mean is not None and len(mean) >= 4:
+            cx, cy, w, h = [float(v) for v in mean[:4]]
+            x1, y1 = cx - w / 2.0, cy - h / 2.0
+            x2, y2 = cx + w / 2.0, cy + h / 2.0
+            return (cx, cy), (cx, y2), (x1, y1, x2, y2)
+
+        raise ValueError(f"Track {getattr(strack, 'track_id', '?')} has no usable Kalman geometry")
+
+    def get_track_predictions(
+        self,
+        allowed_ids: List[int],
+        point: str = "center",
+        include_lost: bool = False,
+    ) -> Dict[int, Tuple[float, float]]:
+        """
+        Recupera le predizioni spaziali del filtro di Kalman per gli ID forniti.
+        `point="center"` mantiene il comportamento storico usato dallo slot manager.
+        `point="feet"` restituisce il punto basso centrale della bbox predetta.
         
         Returns:
             Dict[int, Tuple[float, float]]: Dizionario {track_id: (pred_x, pred_y)}
@@ -99,11 +140,61 @@ class PersonTrackerOnly:
         predictions = {}
         allowed_ids_set = set(allowed_ids)
         
-        for strack in self.tracker.tracked_stracks:
+        track_pools = [getattr(self.tracker, "tracked_stracks", [])]
+        if include_lost:
+            track_pools.append(getattr(self.tracker, "lost_stracks", []))
+
+        for strack in [s for pool in track_pools for s in pool]:
             if strack.track_id in allowed_ids_set:
-                predictions[strack.track_id] = (float(strack.mean[0]), float(strack.mean[1]))
+                try:
+                    center, feet, _ = self._safe_track_geometry(strack)
+                except (TypeError, ValueError, IndexError):
+                    continue
+                predictions[strack.track_id] = feet if point == "feet" else center
                 
         return predictions
+
+    def get_track_native_states(self, allowed_ids: List[int] = None, include_lost: bool = True) -> Dict[int, dict]:
+        """
+        Snapshot sicuro dello stato nativo Ultralytics.
+        Include opzionalmente le tracce Lost, cioe' quelle mantenute vive dalla sola predizione Kalman.
+        """
+        allowed_ids_set = set(allowed_ids) if allowed_ids is not None else None
+        states = {}
+        frame_id = getattr(self.tracker, "frame_id", None)
+        track_pools = [getattr(self.tracker, "tracked_stracks", [])]
+        if include_lost:
+            track_pools.append(getattr(self.tracker, "lost_stracks", []))
+
+        for strack in [s for pool in track_pools for s in pool]:
+            track_id = int(getattr(strack, "track_id", -1))
+            if track_id < 0 or (allowed_ids_set is not None and track_id not in allowed_ids_set):
+                continue
+            try:
+                center, feet, bbox = self._safe_track_geometry(strack)
+            except (TypeError, ValueError, IndexError):
+                continue
+
+            state = getattr(strack, "state", None)
+            last_frame_id = getattr(strack, "frame_id", None)
+            is_lost = state == TrackState.Lost
+            is_stale_tracked = (
+                state == TrackState.Tracked
+                and frame_id is not None
+                and last_frame_id is not None
+                and last_frame_id < frame_id
+            )
+            states[track_id] = {
+                "track_id": track_id,
+                "center": center,
+                "feet": feet,
+                "bbox": bbox,
+                "state": self._track_state_name(strack),
+                "is_kalman_prediction": bool(is_lost or is_stale_tracked),
+                "last_frame_id": last_frame_id,
+            }
+
+        return states
 
     def get_track_last_embeddings(
         self, 
