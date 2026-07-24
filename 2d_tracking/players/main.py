@@ -4,6 +4,12 @@ import sys
 import argparse
 from tqdm import tqdm
 import torch
+import cv2
+import numpy as np
+import json
+import os
+import torch
+import re
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -102,7 +108,7 @@ def load_camera_calibration(video_path):
 
 def load_homography_matrix():
     """Carica la matrice di omografia salvata in precedenza."""
-    h_path = "./tmp_output/homography_matrix.json"
+    h_path = "../../tmp_output/homography_matrix.json"
     if os.path.exists(h_path):
         with open(h_path, 'r') as f:
             data = json.load(f)
@@ -116,7 +122,7 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
     
     # Inizializzazione Video e Componenti
     processor = VideoProcessor(video_path, show_window=not no_display)
-    buffer = VideoBuffer(f"./tmp_output/{clip_name}_{sequence_name}_{pipeline}_result.mp4")
+    buffer = VideoBuffer(f"../../tmp_output/{clip_name}_{sequence_name}_{pipeline}_result.mp4")
     trajectory_manager = TrajectoryManager(max_trail_len=100)
     exporter = MOTChallengeResultExporter()
     cluster_colors = {0: (0, 0, 255), 1: (255, 255, 255), 2: (255, 0, 0)}
@@ -135,7 +141,7 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
     H_matrix = load_homography_matrix()
     
     # Caricamento immagine pulita del campo dall'alto per la visualizzazione della mappa
-    court_bg_path = "court.jpg"  # Assicurati che l'immagine pulita/mappa sia in questa posizione
+    court_bg_path = "./court.jpg"  # Assicurati che l'immagine pulita/mappa sia in questa posizione
     court_template = cv2.imread(court_bg_path) if os.path.exists(court_bg_path) else None
 
     # Inizializziamo il classificatore di maglia con memoria
@@ -210,37 +216,73 @@ def main(pipeline="botsort_my_reid", no_display=False, show_team=False, show_slo
             if court_template is not None and H_matrix is not None:
                 court_view = court_template.copy()
                 
+                # Otteniamo le predizioni del Kalman filter (posizioni dei piedi previste) se disponibili
+                kalman_preds = {}
+                if hasattr(tracker, 'get_track_predictions'):
+                    valid_ids = [t.track_id for t in final_tracks]
+                    kalman_preds = tracker.get_track_predictions(valid_ids)
+
                 for t in final_tracks:
-                    # Prendi il punto di contatto a terra del player/palla (es. centro-basso della bbox)
-                    bbox = t.tlbr  # [ymin, xmin, ymax, xmax] o formato simile del tracker
-                    x_center = (bbox[0] + bbox[2]) / 2.0 # nota: adatta in base a come è strutturato t.tlbr o t.box
-                    # Solitamente usiamo il bordo inferiore centrale della box per i piedi: [x_center, ymax]
-                    foot_point = np.array([[[(bbox[1] + bbox[3])/2.0, bbox[2]]]], dtype=np.float32)
+                    is_predicted = False
+                    foot_x, foot_y = t.feet
                     
-                    # 1. Rettifica il punto se abbiamo la mappa di undistortion
+                    # Verifichiamo se abbiamo una predizione di Kalman associata a questo ID
+                    if t.track_id in kalman_preds:
+                        pred_x, pred_y = kalman_preds[t.track_id]
+                        
+                        # Calcoliamo la distanza tra la posizione reale dei piedi e la stima di Kalman.
+                        # Se la distanza è significativa (es. > 15 pixel) oppure se il tracker è in modalità di sola predizione,
+                        # consideriamo il punto come predetto.
+                        dist_kalman = np.hypot(foot_x - pred_x, foot_y - pred_y)
+                        
+                        # Se vuoi forzare il controllo sullo stato interno (se supportato dal tracker object sottostante):
+                        tracker_native_obj = getattr(t, 'raw_track', None) # o controllo diretto se disponibile
+                        
+                        # Criterio pratico: se la distanza supera una soglia, significa che il box corrente 
+                        # sta subendo l'inerzia della predizione del Kalman o non è stato associato frescamente.
+                        if dist_kalman > 12.0: 
+                            is_predicted = True
+                            foot_x, foot_y = pred_x, pred_y
+
                     if map_x is not None and map_y is not None:
-                        # OpenCV remap lavora su immagini intere, per un singolo punto usiamo cv2.undistortPoints
-                        pt_reshaped = np.array([[[(bbox[1] + bbox[3])/2.0, bbox[2]]]], dtype=np.float32)
+                        pt_reshaped = np.array([[[float(foot_x), float(foot_y)]]], dtype=np.float32)
                         rect_pt = cv2.undistortPoints(pt_reshaped, mtx, dist, None, mtx)
                         source_pt = rect_pt
                     else:
-                        source_pt = foot_point
+                        source_pt = np.array([[[float(foot_x), float(foot_y)]]], dtype=np.float32)
 
-                    # 2. Applica Omografia per mappare sulla court map
                     projected_pt = cv2.perspectiveTransform(source_pt, H_matrix)
                     cx, cy = int(projected_pt[0][0][0]), int(projected_pt[0][0][1])
                     
-                    # Disegna il puntino sulla mappa dall'alto
-                    cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
-                    cv2.putText(court_view, str(t.track_id), (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
-
-                # Ridimensiona la mappa per affiancarla verticalmente o orizzontalmente al frame principale
-                # Supponendo di volerla alta quanto il frame principale:
-                h_f, w_f = drawn_frame.shape[:2]
-                court_resized = cv2.resize(court_view, (int(w_f * (court_view.shape[1]/court_view.shape[0])), h_f))
+                    if is_predicted:
+                        # Pallino tratteggiato / vuoto per la predizione
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), 1)  # Cerchio esterno vuoto
+                        cv2.circle(court_view, (cx, cy), 2, (0, 0, 255), -1) # Centro minuscolo
+                        cv2.putText(court_view, f"{t.track_id}*", (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
+                    else:
+                        # Pallino pieno standard per detection effettiva
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
+                        cv2.putText(court_view, str(t.track_id), (cx + 8, cy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+                        
+                h_f, w_f = drawn_frame.shape[:2]   # Altezza e larghezza del video principale
+                h_c, w_c = court_view.shape[:2]   # Altezza e larghezza originali della mappa court.jpg
                 
-                # Unisci fianco a fianco
-                combined_frame = np.hstack((drawn_frame, court_resized))
+                # Scegliamo un'altezza della mappa proporzionalmente più piccola (es. 40% o 50% dell'altezza del video)
+                # oppure basata su una larghezza fissa ridotta, mantenendo bloccato l'aspect ratio (fx = fy)
+                target_height = int(h_f * 0.55)  # Occupa circa la metà dell'altezza verticale del video
+                scale_factor = target_height / h_c
+                target_width = int(w_c * scale_factor)
+                
+                # Ridimensionamento senza distorsioni (interpolazione lineare)
+                court_resized = cv2.resize(court_view, (target_width, target_height), interpolation=cv2.INTER_AREA)
+                
+                # Poiché ora court_resized è più bassa del video principale, per poter fare l'hstack
+                # dobbiamo riempire lo spazio vuoto verticale rimanente con un padding nero (bande nere sotto la mappa)
+                padded_court = np.zeros((h_f, target_width, 3), dtype=np.uint8)
+                padded_court[0:target_height, 0:target_width] = court_resized
+                
+                # Unisci fianco a fianco perfettamente senza deformazioni
+                combined_frame = np.hstack((drawn_frame, padded_court))
             else:
                 combined_frame = drawn_frame
 
