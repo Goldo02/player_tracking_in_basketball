@@ -12,6 +12,7 @@ from ball_kalman_tracker import BallKalmanTracker
 from detection_memory import DetectionMemory
 from gating import Gating
 from semantic_filter import SemanticFilter
+from ball_color_filter import BallColorFilter
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../players')))
@@ -65,6 +66,11 @@ class BallTrackingConfig:
     clip_model_name: str = "mobileclip_s2"
     clip_checkpoint_path: str = "../../models/mobileclip_s2.pt"
     forbidden_labels: List[str] = field(default_factory=lambda: ["a shoe", "empty court", "a referee head", "an eblow", "a knee", "a hand"])
+
+    # Parametri per il filtro colore HSV
+    use_color_filter: bool = True
+    color_prototype_path: str = "ball_hsv_prototype.pkl"
+    color_similarity_threshold: float = 0.15
 
     min_static_frames: int = 2
 
@@ -138,15 +144,48 @@ class BallTracking:
                 forbidden_confidence_threshold=config.forbidden_confidence_threshold,
             )
 
+        self.color_filter = None
+        if config.use_color_filter:
+            proto_path = config.color_prototype_path
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            candidates_paths = [
+                proto_path,
+                os.path.join(base_dir, proto_path),
+                os.path.join(base_dir, "tmp_output", os.path.basename(proto_path))
+            ]
+            found_path = next((p for p in candidates_paths if os.path.exists(p)), None)
+            
+            if found_path is not None:
+                try:
+                    self.color_filter = BallColorFilter()
+                    self.color_filter.load_prototype(found_path)
+                    print(f"🎨 BallColorFilter caricato con successo da: {found_path}")
+                except Exception as e:
+                    print(f"⚠️ Errore durante il caricamento di BallColorFilter: {e}")
+                    self.color_filter = None
+            else:
+                print(f"⚠️ File prototipo HSV non trovato in {candidates_paths}. BallColorFilter disattivato.")
+
     def track(self, frame: np.ndarray, detections: List[BoundingBoxDetection], frame_idx: int) -> Optional[TrackedBall]:
         # 1. Filtro base confidenza
         filtered = [d for d in detections if d.confidence >= self.config.min_detection_score]
         
-        # 2. Aggiorna memoria (Associa detection per vicinanza e calcola staticità)
+        # 2. Filtro colore HSV (similarità > 0.15 col prototipo)
+        if self.color_filter is not None and self.color_filter.prototype_hist is not None:
+            filtered = [
+                d for d in filtered
+                if self.color_filter.validate_detection(
+                    frame,
+                    [d.x1, d.y1, d.x2, d.y2],
+                    threshold=self.config.color_similarity_threshold
+                )
+            ]
+
+        # 3. Aggiorna memoria (Associa detection per vicinanza e calcola staticità)
         # La mappa last_statuses contiene {id(det): is_static}
         self.last_statuses = self.memory.update(filtered, frame_idx)
         
-        # 3. Filtro candidati (escludiamo le statiche)
+        # 4. Filtro candidati (escludiamo le statiche)
         # Qui usiamo id(det) in modo sicuro perché le detection in 'filtered' 
         # sono le stesse oggetto Python inviate alla memoria un attimo fa.
         candidates = [
@@ -154,13 +193,13 @@ class BallTracking:
             if not self.last_statuses.get(id(d), False)
         ]
 
-        # 4. Ordina per confidenza
+        # 5. Ordina per confidenza
         candidates.sort(key=lambda d: d.confidence, reverse=True)
 
-        # 5. Esegui Tracking
+        # 6. Esegui Tracking
         result = self._bootstrap(frame, candidates) if not self.tracker.is_active else self._update(frame, candidates)
 
-        # 6. Reset dinamico (Immunità)
+        # 7. Reset dinamico (Immunità)
         # Se il tracker ha scelto una palla, diciamo alla memoria che è in movimento
         if result and result.detection:
             self.memory.mark_as_tracked(id(result.detection))

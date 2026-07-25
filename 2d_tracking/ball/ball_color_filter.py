@@ -41,7 +41,7 @@ class BallColorFilter:
 
         return crop
 
-    def validate_detection(self, image: np.ndarray, bbox: list, threshold: float = 0.65) -> bool:
+    def validate_detection(self, image: np.ndarray, bbox: list, threshold: float = 0.15) -> bool:
         """Confronta una detection di YOLO con il prototipo della palla."""
         if self.prototype_hist is None:
             return True # Se non c'è prototipo, per sicurezza la lasciamo passare
