@@ -31,6 +31,17 @@ class TrackedBall:
     def center(self) -> Tuple[float, float]:
         return self.detection.center if self.detection is not None else self.predicted_center
 
+    def to_box(self, default_size: float = 20.0) -> Tuple[float, float, float, float]:
+        """Estrae (x, y, w, h) dalla detection o stima una box attorno al centro."""
+        if self.detection is not None:
+            w = self.detection.x2 - self.detection.x1
+            h = self.detection.y2 - self.detection.y1
+            return self.detection.x1, self.detection.y1, w, h
+        elif self.predicted_center is not None:
+            cx, cy = self.predicted_center
+            return cx - (default_size / 2), cy - (default_size / 2), default_size, default_size
+        return 0.0, 0.0, 0.0, 0.0
+
 @dataclass
 class BallTrackingConfig:
     camera_name: str = "frontal"
@@ -47,7 +58,6 @@ class BallTrackingConfig:
     show_debug: bool = True
     
     # Parametri per il filtraggio dinamico e semantico
-    min_dynamic_score: float = 0.5  # <--- SOGLIA VELOCITÀ PER IL FILTRO HARD
     use_semantic_filter: bool = True
     reverify_radius_threshold: float = 150.0
     forbidden_confidence_threshold: float = 0.75
@@ -79,7 +89,7 @@ class BallTrackingConfig:
                 "match_distance": 50.0,
                 "match_distance_growth": 65.0,
                 "max_search_radius": 400.0,
-                "bootstrap_max_distance": 20.0,
+                "bootstrap_max_distance": 35.0,
                 "max_missed_frames": 8,
                 "process_noise_scale": 2.0,
                 "measurement_noise_scale": 0.2,

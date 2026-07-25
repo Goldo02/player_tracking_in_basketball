@@ -1,0 +1,2 @@
+frame_idx,x_center,y_center,w_norm,h_norm,confidence,source
+0,0.166740,0.315082,0.012857,0.027548,0.4945,yolo_bootstrap
