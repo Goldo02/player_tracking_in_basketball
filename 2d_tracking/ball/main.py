@@ -82,7 +82,13 @@ class BallTrackingOrchestrator:
                 # Rendering grafico live
                 annotated = frame.copy()
                 drawer = FrameDrawer(annotated)
-                drawer.draw_ball(tracked_ball, detections, trails, frame_idx, self.config.min_detection_score)
+                drawer.draw_ball(
+                    tracked_ball,
+                    detections,
+                    trails=trails,
+                    frame_idx=frame_idx,
+                    min_detection_score=self.config.min_detection_score,
+                )
                 drawer.draw_semantic_filtered_detections(
                     detections=detections,
                     ball_tracking=self.ball_tracking,
@@ -109,7 +115,7 @@ class BallTrackingOrchestrator:
             offline_trails = self.trajectory_manager.post_process_offline()
 
             # 2. Deleghiamo l'esportazione passando i dati grezzi e il gestore delle traiettorie
-            self.exporter.export(history_tracked_balls, self.trajectory_manager, last_frame_idx)
+            self.exporter.export(history_tracked_balls, last_frame_idx)
 
             # 3. Salvataggio immagine finale della traiettoria completa
             if last_frame is not None and last_frame_idx is not None:

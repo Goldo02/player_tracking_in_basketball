@@ -5,6 +5,9 @@ from typing import Optional
 import numpy as np
 import cv2
 
+# Offset iniziale richiesto per il primo frame (es. parte da 2 anziché da 0)
+FRAME_OFFSET = 2
+
 def extract_frame_idx(filename: str) -> Optional[int]:
     """Estrae l'indice sequenziale (1, 2, 3...) dal nome del file YOLO."""
     match = re.search(r'frame_(\d+)', filename)
@@ -100,22 +103,19 @@ def process_dataset(dataset_root: str, output_root: str) -> None:
             for i in range(len(sorted_raw)):
                 yolo_curr, (x_curr, y_curr, w_curr, h_curr) = sorted_raw[i]
                 
-                # 1. Mappatura reale con passo di 5 frame, shiftata a 0-based (-1)
-                # Es: yolo_idx 1 -> frame reale 0, yolo_idx 2 -> frame reale 5, ecc.
-                real_frame_curr = (yolo_curr - 1) * 5
+                # Mappatura con l'offset iniziale applicato al primo frame (yolo_idx == 1 -> FRAME_OFFSET)
+                real_frame_curr = FRAME_OFFSET + (yolo_curr - 1) * 5
                 
                 interpolated_map[real_frame_curr] = (x_curr, y_curr, w_curr, h_curr)
                 source_map[real_frame_curr] = "gt"
 
-                # 2. Se c'è un elemento successivo, calcoliamo i 4 frame intermedi da interpolare
+                # Se c'è un elemento successivo, calcoliamo i frame intermedi da interpolare
                 if i < len(sorted_raw) - 1:
                     yolo_next, (x_next, y_next, w_next, h_next) = sorted_raw[i+1]
-                    real_frame_next = (yolo_next - 1) * 5
-                    
                     yolo_gap = yolo_next - yolo_curr
                     
                     if yolo_gap == 1:
-                        num_missing = 4  # Es. 4 frame in mezzo (es. tra 0 e 5 ci sono 1, 2, 3, 4)
+                        num_missing = 4
                         interp_xy = interpolate_points((x_curr, y_curr), (x_next, y_next), num_missing)
                         interp_wh = interpolate_points((w_curr, h_curr), (w_next, h_next), num_missing)
                         
@@ -134,8 +134,8 @@ def process_dataset(dataset_root: str, output_root: str) -> None:
                             interpolated_map[m_frame] = (pt_xy[0], pt_xy[1], pt_wh[0], pt_wh[1])
                             source_map[m_frame] = "interpolated"
 
-            # L'ultimo frame massimo reale (0-based)
-            max_real_frame = (max_yolo_idx - 1) * 5
+            # L'ultimo frame massimo reale basato sull'offset
+            max_real_frame = FRAME_OFFSET + (max_yolo_idx - 1) * 5
 
             # Percorso di salvataggio
             out_dir = os.path.join(output_root, f"eval_data_{track_name}", clip_name, "gt")
@@ -143,8 +143,8 @@ def process_dataset(dataset_root: str, output_root: str) -> None:
             out_file_path = os.path.join(out_dir, "gt.txt")
 
             records = []
-            # 3. Il ciclo parte da 0 fino a max_real_frame compreso
-            for f_idx in range(0, max_real_frame + 1):
+            # Il ciclo parte esattamente da FRAME_OFFSET fino a max_real_frame compreso
+            for f_idx in range(FRAME_OFFSET, max_real_frame + 1):
                 if f_idx in interpolated_map:
                     x, y, w, h = interpolated_map[f_idx]
                     confidence = 1.00
@@ -160,7 +160,7 @@ def process_dataset(dataset_root: str, output_root: str) -> None:
                 f.write("frame_idx,x,y,w,h,confidence,source\n")
                 f.writelines(records)
 
-            print(f"     ✅ Salvato: {out_file_path} (Range frame reali: 0 -> {max_real_frame})")
+            print(f"     ✅ Salvato: {out_file_path} (Range frame reali: {FRAME_OFFSET} -> {max_real_frame})")
 
 def draw_trajectory_on_last_frame(video_path: str, gt_txt_path: str, output_image_path: str) -> None:
     """
@@ -175,16 +175,12 @@ def draw_trajectory_on_last_frame(video_path: str, gt_txt_path: str, output_imag
         print(f"⚠️ File GT non trovato: {gt_txt_path}")
         return
 
-    # Apriamo il video con OpenCV
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         print(f"⚠️ Impossibile aprire il video: {video_path}")
         return
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    
-    # Ci posizioniamo direttamente sull'ultimo frame disponibile
     last_frame_idx = max(0, total_frames - 1)
     cap.set(cv2.CAP_PROP_POS_FRAMES, last_frame_idx)
     
@@ -197,44 +193,33 @@ def draw_trajectory_on_last_frame(video_path: str, gt_txt_path: str, output_imag
 
     h_img, w_img, _ = frame.shape
 
-    # Leggiamo il file di ground truth salvato in precedenza
     points_to_draw = []
     with open(gt_txt_path, "r") as f:
         lines = f.readlines()
         
-    for line in lines[1:]: # Salta l'header
+    for line in lines[1:]:
         parts = line.strip().split(",")
         if len(parts) >= 7:
-            f_idx = int(parts[0])
             x_norm = float(parts[1])
             y_norm = float(parts[2])
             confidence = float(parts[5])
             source = parts[6]
             
-            # Consideriamo solo i punti validi (gt o interpolated)
             if confidence > 0 and source != "none":
-                # Convertiamo le coordinate normalizzate YOLO in pixel assoluti
                 cx_px = int(x_norm * w_img)
                 cy_px = int(y_norm * h_img)
                 points_to_draw.append((cx_px, cy_px, source))
 
-    # Disegniamo la traiettoria sul frame
     for i in range(len(points_to_draw) - 1):
         pt1 = (points_to_draw[i][0], points_to_draw[i][1])
         pt2 = (points_to_draw[i+1][0], points_to_draw[i+1][1])
-        # Linea di collegamento tra i punti della traiettoria (colore verde)
         cv2.line(frame, pt1, pt2, (0, 255, 0), 2)
 
-    # Disegniamo i cerchietti sui singoli punti
     for cx, cy, source in points_to_draw:
-        # Colore diverso se il punto è 'gt' (Rosso) o 'interpolated' (Giallo)
         color = (0, 0, 255) if source == "gt" else (0, 255, 255)
         cv2.circle(frame, (cx, cy), 4, color, -1)
 
-    # Creiamo la cartella di output temporanea se non esiste
     os.makedirs(os.path.dirname(output_image_path), exist_ok=True)
-    
-    # Salviamo l'immagine finale
     cv2.imwrite(output_image_path, frame)
     print(f"🖼️ Immagine con traiettoria salvata in: {output_image_path}")
 
@@ -242,12 +227,15 @@ if __name__ == "__main__":
     _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
     DATASET_ROOT = os.path.abspath(os.path.join(_SCRIPT_DIR, "../../dataset"))
     OUTPUT_ROOT = os.path.join(_SCRIPT_DIR, "ball_evaluation_data")
+
+    # Elabora interamente tutte le cartelle di tracking e clip presenti nel dataset
+    process_dataset(DATASET_ROOT, OUTPUT_ROOT)
+
+    # Esempio di utilizzo opzionale per disegnare la traiettoria su una clip specifica
     TRACK_NAME = "tracking_02"
     CLIP_NAME = "out4" 
     OUT_FILE_PATH = os.path.join(OUTPUT_ROOT, f"eval_data_{TRACK_NAME}", CLIP_NAME, "gt", "gt.txt")
-
-    process_dataset(DATASET_ROOT, OUTPUT_ROOT)
-    video_path = os.path.abspath(os.path.join(DATASET_ROOT, f"../dataset/tracking_02/{CLIP_NAME}.mp4")) # Modifica il path se necessario
+    video_path = os.path.abspath(os.path.join(DATASET_ROOT, TRACK_NAME, f"{CLIP_NAME}.mp4"))
     tmp_output_dir = os.path.abspath(os.path.join(_SCRIPT_DIR, "../../tmp_output"))
     output_image_path = os.path.join(tmp_output_dir, f"{TRACK_NAME}_{CLIP_NAME}_trajectory.jpg")
 

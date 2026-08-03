@@ -21,12 +21,15 @@ class RoiFilter:
 
     def _get_mask_by_name(self, name: str) -> np.ndarray:
         """Contiene la logica di mappatura delle ROI."""
-        if "out13" in name or "out4" in name:
-            # ROI Frontale / Sinistra
+        if "out13" in name:
+            # ROI Frontale (mantenuta originale)
             return np.array([(0, 1295), (0, 1678), (3840, 1678), (3840, 1415), (3115, 1000), (600, 960)], dtype=np.int32)
+        elif "out4" in name:
+            # Nuova ROI per out4
+            return np.array([(2500, 2160), (3840, 1500), (3840, 950), (550, 0), (0, 0), (0, 2160)], dtype=np.int32)
         elif "out2" in name:
-            # ROI Destra
-            return np.array([(0, 1000), (3840, 1000), (3840, 1678), (0, 1678)], dtype=np.int32)
+            # Nuova ROI per out2
+            return np.array([(1000, 2160), (0, 1650), (0, 540), (2780, 0), (3840, 0), (3840, 2160)], dtype=np.int32)
         else:
             print(f"Attenzione: Nessuna ROI definita per {name}. Il filtro sarà disabilitato.")
             return np.array([], dtype=np.int32)
@@ -172,7 +175,7 @@ class RTDETRDetector(Detector):
 
 
 if __name__ == "__main__":
-    video_path = "./dataset/tracking_02/out13.mp4"
+    video_path = "../dataset/tracking_02/out13.mp4"
     video_filename = os.path.basename(video_path)
 
     parser = argparse.ArgumentParser()
@@ -185,10 +188,10 @@ if __name__ == "__main__":
     object_type = args.type
     if object_type == "ball":
         class_id = 0
-        model_path = "./models/yolo_ball_detector.pt" if args.detector == "yolo" else "./models/rt-detr_detector.pt"
+        model_path = "../models/yolo_ball_detector.pt" if args.detector == "yolo" else "../models/rt-detr_detector.pt"
     else:
         class_id = 1
-        model_path = "./models/yolo_persons_detector.pt" if args.detector == "yolo" else "./models/rt-detr_detector.pt"
+        model_path = "../models/yolo_persons_detector.pt" if args.detector == "yolo" else "../models/rt-detr_detector.pt"
 
     processor = VideoProcessor(video_path, "Detection", not args.no_display)
     buffer = VideoBuffer(f"./tmp_output/{object_type}_detection_result_{args.detector}.mp4")

@@ -14,11 +14,6 @@ import glob
 import argparse
 from typing import Dict, Any
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../players')))
-
-from trajectory_manager import TrajectoryManager
-
 class BallResultExporter:
     def __init__(self, output_txt_path: str, frame_width: int = 3840, frame_height: int = 2160):
         self.output_txt_path = output_txt_path
@@ -46,7 +41,6 @@ class BallResultExporter:
     def export(
         self,
         history_tracked_balls: Dict[int, Optional[TrackedBall]],
-        trajectory_manager: TrajectoryManager,
         last_frame_idx: Optional[int]
     ) -> None:
         if last_frame_idx is None or last_frame_idx <= 0:
@@ -54,67 +48,76 @@ class BallResultExporter:
             return
 
         os.makedirs(os.path.dirname(self.output_txt_path), exist_ok=True)
+        total_frames = last_frame_idx
         
-        # Recuperiamo la mappa interpolata
-        interpolated_map = trajectory_manager.get_interpolated_map(track_id=0)
-        
-        # Individuiamo l'ultimo frame in cui c'è stata una vera detection YOLO (convertito in 0-based)
-        last_yolo_frame = 0
-        total_frames = last_frame_idx # Assendo last_frame_idx la quantità totale
-        
+        # 1. Raccogliamo e pre-calcoliamo i dati normalizzati di tutti i frame con detection YOLO valida
+        yolo_data = {}
         for f_eval in range(0, total_frames):
-            lookup_idx = f_eval
-            tb = history_tracked_balls.get(lookup_idx)
+            tb = history_tracked_balls.get(f_eval)
             if tb is not None and tb.source.startswith("yolo_"):
-                last_yolo_frame = f_eval
+                x, y, w, h = tb.to_box(default_size=20.0)
+                conf = tb.detection.confidence if tb.detection is not None else 0.0
+                xc, yc, wn, hn = self.convert_to_yolo(x, y, w, h, self.frame_width, self.frame_height)
+                yolo_data[f_eval] = {
+                    "x_center": xc, "y_center": yc, 
+                    "w_norm": wn, "h_norm": hn, 
+                    "confidence": conf, "source": tb.source
+                }
 
+        yolo_frames = sorted(yolo_data.keys())
         tracking_records = []
 
-        # Ciclo da 0 a total_frames - 1
+        # 2. Scansione di tutti i frame da 0 a total_frames - 1
         for f_eval in range(0, total_frames):
-            lookup_idx = f_eval
-            tb = history_tracked_balls.get(lookup_idx)
+            tb = history_tracked_balls.get(f_eval)
             
-            x, y, w, h = 0.0, 0.0, 0.0, 0.0
+            x_center, y_center, w_norm, h_norm = 0.0, 0.0, 0.0, 0.0
             confidence = 0.0
             source = "none"
 
-            # 1. Controllo se c'è una detection YOLO diretta
-            if tb is not None and tb.source.startswith("yolo_"):
-                x, y, w, h = tb.to_box(default_size=20.0)
-                confidence = tb.detection.confidence if tb.detection is not None else 0.0
-                source = tb.source
+            # CASO A: Frame YOLO diretto
+            if f_eval in yolo_data:
+                data = yolo_data[f_eval]
+                x_center = data["x_center"]
+                y_center = data["y_center"]
+                w_norm = data["w_norm"]
+                h_norm = data["h_norm"]
+                confidence = data["confidence"]
+                source = data["source"]
 
-            # 2. Se siamo PRIMA dell'ultimo YOLO e il frame è interpolato nella mappa
-            elif f_eval < last_yolo_frame and lookup_idx in interpolated_map:
-                px, py = interpolated_map[lookup_idx]
-                w, h = 20.0, 20.0
-                x = px - (w / 2)
-                y = py - (h / 2)
+            # CASO B: Frame INTERMEDIO compreso tra due YOLO -> Interpolazione Lineare Pura
+            elif yolo_frames and yolo_frames[0] < f_eval < yolo_frames[-1]:
+                prev_yolo = max([yf for yf in yolo_frames if yf < f_eval])
+                next_yolo = min([yf for yf in yolo_frames if yf > f_eval])
+                
+                d_prev = yolo_data[prev_yolo]
+                d_next = yolo_data[next_yolo]
+                
+                # Fattore di interpolazione lineare (alpha tra 0 e 1)
+                alpha = (f_eval - prev_yolo) / (next_yolo - prev_yolo)
+                
+                # Interpolazione lineare matematica perfetta sui valori normalizzati
+                x_center = d_prev["x_center"] + alpha * (d_next["x_center"] - d_prev["x_center"])
+                y_center = d_prev["y_center"] + alpha * (d_next["y_center"] - d_prev["y_center"])
+                w_norm = d_prev["w_norm"] + alpha * (d_next["w_norm"] - d_prev["w_norm"])
+                h_norm = d_prev["h_norm"] + alpha * (d_next["h_norm"] - d_prev["h_norm"])
+                
                 confidence = 1.0
                 source = "offline_interpolated"
 
-            # 3. Se siamo DOPO l'ultimo YOLO o Kalman
-            elif tb is not None and tb.source == "kalman_only":
+            # CASO C: DOPO l'ultima YOLO (Coda finale con Kalman se presente)
+            elif yolo_frames and f_eval > yolo_frames[-1] and tb is not None and tb.source == "kalman_only":
                 x, y, w, h = tb.to_box(default_size=20.0)
+                x_center, y_center, w_norm, h_norm = self.convert_to_yolo(x, y, w, h, self.frame_width, self.frame_height)
                 confidence = 0.0
                 source = "kalman_only"
 
-            # 4. Altrimenti resta none
+            # CASO D: Nessun dato
             else:
-                x, y, w, h = 0.0, 0.0, 0.0, 0.0
+                x_center, y_center, w_norm, h_norm = 0.0, 0.0, 0.0, 0.0
                 confidence = 0.0
                 source = "none"
 
-            # Conversione in formato YOLO normalizzato
-            if source != "none":
-                x_center, y_center, w_norm, h_norm = self.convert_to_yolo(
-                    x, y, w, h, self.frame_width, self.frame_height
-                )
-            else:
-                x_center, y_center, w_norm, h_norm = 0.0, 0.0, 0.0, 0.0
-
-            # Salviamo scrivendo f_eval (0-based) come primo parametro
             tracking_records.append(f"{f_eval},{x_center:.6f},{y_center:.6f},{w_norm:.6f},{h_norm:.6f},{confidence:.4f},{source}\n")
 
         with open(self.output_txt_path, "w") as f:
@@ -131,7 +134,7 @@ class BallTrackerEvaluator:
         iou_threshold: float = 0.5,
         video_path: str = None,
         debug_output_dir: str = "./debug_boxes",
-        tracking_frame_offset: int = 2,
+        tracking_frame_offset: int = 0,
         frame_width: int = 3840,
         frame_height: int = 2160,
     ):

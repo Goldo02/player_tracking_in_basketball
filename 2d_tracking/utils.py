@@ -109,48 +109,77 @@ class FrameDrawer:
             pts = np.array(points[-max_points:], dtype=np.int32).reshape((-1, 1, 2))
             cv2.polylines(self.frame, [pts], isClosed=False, color=color, thickness=thickness)
 
+    def draw_semantic_filtered_detections(
+        self,
+        detections: List[BoundingBoxDetection],
+        ball_tracking=None,
+        min_detection_score: float = 0.25,
+        reverify_radius_threshold: float = 150.0,
+        frame=None,
+    ) -> None:
+        """Disegna in modo minimale i detections che superano la soglia minima."""
+        if not detections:
+            return
+        filtered = [d for d in detections if d.confidence >= min_detection_score]
+        if not filtered:
+            return
+        self.draw_boxes(filtered, color=(255, 165, 0), thickness=1, show_confidence=False)
+
+    def draw_static_detections(self, detections: List[BoundingBoxDetection], ball_tracking=None, min_detection_score: float = 0.25) -> None:
+        """Disegna i detections statici/secondari in grigio come overlay di supporto."""
+        if not detections:
+            return
+        filtered = [d for d in detections if d.confidence >= min_detection_score]
+        if not filtered:
+            return
+        self.draw_boxes(filtered, color=(128, 128, 128), thickness=1, show_confidence=False)
+
     def draw_ball(
         self,
         tracked_ball,
         detections: List[BoundingBoxDetection],
-        trajectory_manager,
-        frame_idx: int,
-        min_detection_score: float,
+        trajectory_manager=None,
+        frame_idx: int = 0,
+        min_detection_score: float = 0.25,
+        trails=None,
+        trail_max_points=None,
     ) -> None:
         """Disegna tutte le annotazioni del ball tracking: detections, trail e stato del tracker."""
-        # Detections filtrate per score
-        filtered = [d for d in detections if d.confidence >= min_detection_score]
+        
+        # 1. Se viene passato un dizionario di trails pre-calcolato (es. in post-processing offline), usalo direttamente
+        if trails is not None:
+            self.draw_tracking_trail(trails, color=(0, 255, 255), thickness=2)
+        elif trajectory_manager is not None:
+            # 2. Altrimenti, logica standard basata sul trajectory_manager attivo
+            filtered = [d for d in detections if d.confidence >= min_detection_score]
 
-        # Detections non associate → rosso
-        non_tracked = [
-            d for d in filtered
-            if tracked_ball is None or tracked_ball.detection is None or d is not tracked_ball.detection
-        ]
-        self.draw_boxes(non_tracked, color=(0, 0, 255), show_confidence=True)
+            non_tracked = [
+                d for d in filtered
+                if tracked_ball is None or tracked_ball.detection is None or d is not tracked_ball.detection
+            ]
+            self.draw_boxes(non_tracked, color=(0, 0, 255), show_confidence=True)
 
-        # Detection associata → verde + distanze candidati
-        if tracked_ball is not None and tracked_ball.detection is not None:
-            self.draw_boxes([tracked_ball.detection], color=(0, 255, 0), show_confidence=True)
-            for detection, distance in tracked_ball.candidate_distances:
-                cv2.putText(
-                    self.frame, f"dist {distance:.1f}",
-                    (int(detection.x1), int(detection.y1) + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
-                )
+            if tracked_ball is not None and tracked_ball.detection is not None:
+                self.draw_boxes([tracked_ball.detection], color=(0, 255, 0), show_confidence=True)
+                for detection, distance in tracked_ball.candidate_distances:
+                    cv2.putText(
+                        self.frame, f"dist {distance:.1f}",
+                        (int(detection.x1), int(detection.y1) + 20),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
+                    )
 
-        # Trail: aggiornata solo se il tracker ha una detection reale (non durante bootstrap o predizione pura)
-        _TRAIL_SOURCES = {"yolo_corrected"}
-        active_tracks = []
-        if tracked_ball is not None and tracked_ball.source in _TRAIL_SOURCES:
-            cx, cy = tracked_ball.center
-            active_tracks.append(BoundingBoxTracking(
-                x1=cx - 5, y1=cy - 5, x2=cx + 5, y2=cy,
-                confidence=1.0, class_id=0, track_id=0
-            ))
-        trails = trajectory_manager.update(active_tracks, frame_idx)
-        self.draw_tracking_trail(trails, color=(0, 255, 255), thickness=2)
+            _TRAIL_SOURCES = {"yolo_corrected"}
+            active_tracks = []
+            if tracked_ball is not None and tracked_ball.source in _TRAIL_SOURCES:
+                cx, cy = tracked_ball.center
+                active_tracks.append(BoundingBoxTracking(
+                    x1=cx - 5, y1=cy - 5, x2=cx + 5, y2=cy,
+                    confidence=1.0, class_id=0, track_id=0
+                ))
+            computed_trails = trajectory_manager.update(active_tracks, frame_idx)
+            self.draw_tracking_trail(computed_trails, color=(0, 255, 255), thickness=2)
 
-        # Overlay stato tracker
+        # Overlay stato tracker (se presente)
         if tracked_ball is None:
             cv2.putText(self.frame, "Tracker inactive", (20, 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
@@ -168,6 +197,209 @@ class FrameDrawer:
                     (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
         cv2.putText(self.frame, f"Search Radius: {tracked_ball.search_radius:.1f}",
                     (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+
+    def draw_court_map(
+        self,
+        court_template,
+        h_mapper,
+        view_type,
+        slot_manager,
+        native_track_states,
+        final_tracks,
+        point_smoother,
+    ):
+        """Disegna la vista del campo dall'alto con i punti proiettati e levigati."""
+        if court_template is None or view_type not in h_mapper.homographies:
+            return None
+
+        court_view = court_template.copy()
+
+        raw_to_display_id = {}
+        if slot_manager is not None:
+            raw_to_display_id = {
+                s.current_track_id: s.slot_id
+                for s in slot_manager.slots
+                if s.is_active and s.current_track_id is not None
+            }
+
+        map_points_data = []
+        active_track_ids_for_smoothing = []
+
+        if native_track_states:
+            for raw_track_id, state in native_track_states.items():
+                if slot_manager is not None and raw_track_id not in raw_to_display_id:
+                    continue
+                foot_x, foot_y = state["feet"]
+                display_id = raw_to_display_id.get(raw_track_id, raw_track_id)
+                active_track_ids_for_smoothing.append(display_id)
+
+                map_points_data.append({
+                    "track_id": display_id,
+                    "feet": [float(foot_x), float(foot_y)],
+                    "is_predicted": state["is_kalman_prediction"],
+                })
+        else:
+            map_points_data = [
+                {
+                    "track_id": t.track_id,
+                    "feet": [float(t.feet[0]), float(t.feet[1])],
+                    "is_predicted": False,
+                }
+                for t in final_tracks
+            ]
+            active_track_ids_for_smoothing = [t.track_id for t in final_tracks]
+
+        # Pulizia dei track non più attivi nello smoother
+        point_smoother.clean_stale_tracks(active_track_ids_for_smoothing)
+
+        if map_points_data:
+            coords_list = [p["feet"] for p in map_points_data]
+            try:
+                projected_coords = h_mapper.map_unrectified_points_into_2d_real_world_plane(view_type, coords_list)
+
+                for point_info, proj_pt in zip(map_points_data, projected_coords):
+                    smoothed_pt = point_smoother.update(
+                        point_info["track_id"], np.array(proj_pt, dtype=np.float32)
+                    )
+
+                    cx, cy = int(smoothed_pt[0]), int(smoothed_pt[1])
+
+                    if point_info["is_predicted"]:
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), 1)
+                        cv2.circle(court_view, (cx, cy), 2, (0, 0, 255), -1)
+                        cv2.putText(
+                            court_view,
+                            f"{point_info['track_id']}*",
+                            (cx + 8, cy + 4),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.4,
+                            (200, 200, 200),
+                            1,
+                        )
+                    else:
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
+                        cv2.putText(
+                            court_view,
+                            str(point_info["track_id"]),
+                            (cx + 8, cy + 4),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5,
+                            (255, 255, 255),
+                            2,
+                        )
+            except Exception as e:
+                print(f"Errore durante la proiezione dei punti sulla mappa: {e}")
+
+        return court_view
+
+    def get_combined_view(
+        self,
+        court_template,
+        h_mapper,
+        view_type,
+        slot_manager,
+        native_track_states,
+        final_tracks,
+        point_smoother,
+    ):
+        """Genera la vista della mappa omografica, la ridimensiona e la affianca al frame principale."""
+        drawn_frame = self.get_frame()
+        
+        if court_template is None or view_type not in h_mapper.homographies:
+            return drawn_frame
+
+        court_view = court_template.copy()
+
+        raw_to_display_id = {}
+        if slot_manager is not None:
+            raw_to_display_id = {
+                s.current_track_id: s.slot_id
+                for s in slot_manager.slots
+                if s.is_active and s.current_track_id is not None
+            }
+
+        map_points_data = []
+        active_track_ids_for_smoothing = []
+
+        if native_track_states:
+            for raw_track_id, state in native_track_states.items():
+                if slot_manager is not None and raw_track_id not in raw_to_display_id:
+                    continue
+                foot_x, foot_y = state["feet"]
+                display_id = raw_to_display_id.get(raw_track_id, raw_track_id)
+                active_track_ids_for_smoothing.append(display_id)
+
+                map_points_data.append({
+                    "track_id": display_id,
+                    "feet": [float(foot_x), float(foot_y)],
+                    "is_predicted": state["is_kalman_prediction"],
+                })
+        else:
+            map_points_data = [
+                {
+                    "track_id": t.track_id,
+                    "feet": [float(t.feet[0]), float(t.feet[1])],
+                    "is_predicted": False,
+                }
+                for t in final_tracks
+            ]
+            active_track_ids_for_smoothing = [t.track_id for t in final_tracks]
+
+        # Pulizia dei track non più attivi nello smoother
+        point_smoother.clean_stale_tracks(active_track_ids_for_smoothing)
+
+        if map_points_data:
+            coords_list = [p["feet"] for p in map_points_data]
+            try:
+                projected_coords = h_mapper.map_unrectified_points_into_2d_real_world_plane(view_type, coords_list)
+
+                for point_info, proj_pt in zip(map_points_data, projected_coords):
+                    smoothed_pt = point_smoother.update(
+                        point_info["track_id"], np.array(proj_pt, dtype=np.float32)
+                    )
+
+                    cx, cy = int(smoothed_pt[0]), int(smoothed_pt[1])
+
+                    if point_info["is_predicted"]:
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), 1)
+                        cv2.circle(court_view, (cx, cy), 2, (0, 0, 255), -1)
+                        cv2.putText(
+                            court_view,
+                            f"{point_info['track_id']}*",
+                            (cx + 8, cy + 4),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.4,
+                            (200, 200, 200),
+                            1,
+                        )
+                    else:
+                        cv2.circle(court_view, (cx, cy), 6, (0, 0, 255), -1)
+                        cv2.putText(
+                            court_view,
+                            str(point_info["track_id"]),
+                            (cx + 8, cy + 4),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5,
+                            (255, 255, 255),
+                            2,
+                        )
+            except Exception as e:
+                print(f"Errore durante la proiezione dei punti sulla mappa: {e}")
+
+        # Ridimensionamento e padding della mappa del campo
+        h_f, w_f = drawn_frame.shape[:2]
+        h_c, w_c = court_view.shape[:2]
+        
+        target_height = int(h_f * 0.55)
+        scale_factor = target_height / h_c
+        target_width = int(w_c * scale_factor)
+        
+        court_resized = cv2.resize(court_view, (target_width, target_height), interpolation=cv2.INTER_AREA)
+        
+        padded_court = np.zeros((h_f, target_width, 3), dtype=np.uint8)
+        padded_court[0:target_height, 0:target_width] = court_resized
+        
+        return np.hstack((drawn_frame, padded_court))
 
     def get_frame(self) -> np.ndarray:
         return self.frame
