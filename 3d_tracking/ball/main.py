@@ -13,7 +13,7 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../players')))
 
-from geometry_transform import GeometryTransform
+from geometry_transform import GeometryProcessor
 from visualizer import Visualizer
 from filters import EpipolarGeometryFilter, FieldFilter
 from trajectory_evaluator import TrajectoryEvaluator
@@ -31,11 +31,13 @@ def main():
 
     print(f"--> Esecuzione in corso per: {tracking_folder_name}")
 
-    geom = GeometryTransform()
+    # Utilizzo della nuova classe GeometryProcessor con cache integrata
+    geom = GeometryProcessor()
     
-    mtx2, dist2, P2 = geom.load_projection_matrix(geom.get_calib_path(2))
-    mtx4, dist4, P4 = geom.load_projection_matrix(geom.get_calib_path(4))
-    mtx13, dist13, P13 = geom.load_projection_matrix(geom.get_calib_path(13))
+    # Caricamento delle proiezioni tramite il nuovo metodo
+    mtx2, dist2, P2 = geom.load_camera_projection(2)
+    mtx4, dist4, P4 = geom.load_camera_projection(4)
+    mtx13, dist13, P13 = geom.load_camera_projection(13)
     
     base_dir = f"../../2d_tracking/ball/ball_evaluation_data/{tracking_folder_name}"
     
@@ -257,7 +259,6 @@ def main():
                 print(f"[PRED] Frame {frame_idx}: ACCETTATO (usato {used_pair})")
             else:
                 print(f"[PRED] Frame {frame_idx}: SCARTATO -> {failure_reason}")
-                pass
 
         if len(points_pred_raw) > 0:
             points_pred_raw = np.array(points_pred_raw)
