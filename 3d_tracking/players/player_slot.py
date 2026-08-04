@@ -39,113 +39,115 @@ class PlayerSlot:
         self.assigned_this_frame = False
 
 
+class MultiViewHomographyFusion:
+    def __init__(self, match_distance: float = 30.0): 
+        self.match_distance = match_distance
+
+    def fuse_views(self, frame_players: dict, calib_cache: Any, geometry_transform: Any) -> List[Dict[str, Any]]:
+        all_detections = []
+        
+        for cam_name, cam_data in frame_players.items():
+            if not cam_data:
+                continue
+            for tid, info in cam_data.items():
+                pos = info.get("court_pos")
+                if pos is not None:
+                    court_pos = np.asarray(pos, dtype=np.float32)
+                    if np.isfinite(court_pos).all():
+                        all_detections.append({
+                            "camera": cam_name,
+                            "track_id": tid,
+                            "court_pos": court_pos,
+                            "center_px": info.get("center_px")
+                        })
+
+        if not all_detections:
+            return []
+
+        clusters = []
+        for det in all_detections:
+            merged = False
+            for cluster in clusters:
+                if any(s["camera"] == det["camera"] for s in cluster["sources"]):
+                    continue
+                
+                rep_pos = cluster["court_pos"]
+                dist = float(np.linalg.norm(rep_pos - det["court_pos"]))
+                
+                if dist <= self.match_distance:
+                    cluster["sources"].append({
+                        "camera": det["camera"],
+                        "track_id": det["track_id"],
+                        "center_px": det["center_px"],
+                        "court_pos": det["court_pos"]
+                    })
+                    cluster["court_pos"] = np.mean([s["court_pos"] for s in cluster["sources"]], axis=0)
+                    merged = True
+                    break
+            
+            if not merged:
+                clusters.append({
+                    "court_pos": det["court_pos"],
+                    "sources": [{
+                        "camera": det["camera"],
+                        "track_id": det["track_id"],
+                        "center_px": det["center_px"],
+                        "court_pos": det["court_pos"]
+                    }]
+                })
+
+        fused_entities = []
+        for cluster in clusters[:12]:
+            sources_map = {s["camera"]: s["track_id"] for s in cluster["sources"]}
+            
+            xyz = None
+            if geometry_transform and hasattr(geometry_transform, "triangulate_direct"):
+                cam_list = list(sources_map.keys())
+                if len(cam_list) >= 2:
+                    cam_a = "out13" if "out13" in cam_list else cam_list[0]
+                    cam_b = [c for c in cam_list if c != cam_a][0]
+                    
+                    p_a = next(s["center_px"] for s in cluster["sources"] if s["camera"] == cam_a)
+                    p_b = next(s["center_px"] for s in cluster["sources"] if s["camera"] == cam_b)
+                    
+                    xyz = geometry_transform.triangulate_direct(cam_a, cam_b, p_a, p_b, calib_cache)
+
+            if xyz is None:
+                xyz = pixel_homography_to_meters(cluster["court_pos"])
+
+            primary_ref_id = sources_map.get("out13", list(sources_map.values())[0])
+
+            fused_entities.append({
+                "ref_id": primary_ref_id,
+                "sources": sources_map,
+                "court_pos": cluster["court_pos"],
+                "xyz": xyz,
+                "view_count": len(cluster["sources"])
+            })
+
+        return fused_entities
+
+
 class PlayerSlotManager:
-    def __init__(self, num_slots=12, max_stale_frames=5, match_distance=20.0, debug_frame_limit=300):
+    def __init__(self, num_slots=12, max_stale_frames=5, match_distance=30.0, max_jump_distance_m=1.0, debug_frame_limit=300):
         self.num_slots = num_slots
         self.max_stale_frames = max_stale_frames
         self.match_distance = match_distance
+        self.max_jump_distance_m = max_jump_distance_m  
         self.debug_frame_limit = debug_frame_limit
         self.slots = [PlayerSlot(slot_id=i) for i in range(num_slots)]
+        self.fusion_engine = MultiViewHomographyFusion(match_distance=match_distance)
 
     def assign_frame(self, frame_players, calib_cache, frame_idx=None, geometry_transform=None):
-        matches = []
-        ref_ids = list(frame_players.get("out13", {}).keys())
-        
         is_debug = frame_idx is not None and frame_idx <= self.debug_frame_limit
         if is_debug:
             print(f"\n================ [DEBUG FRAME {frame_idx}] ================")
-            print(f"-> Giocatori grezzi rilevati in out13 ({len(ref_ids)}): {ref_ids}")
 
-        if ref_ids:
-            ref_points = {}
-            for tid, info in frame_players["out13"].items():
-                pos = info.get("court_pos")
-                if pos is not None:
-                    ref_points[tid] = np.asarray(pos, dtype=np.float32)
-
-            all_other_candidates = []
-            for cam_name in ["out4", "out2"]:
-                if cam_name not in frame_players or not frame_players[cam_name]:
-                    continue
-                for tid, info in frame_players[cam_name].items():
-                    pos = info.get("court_pos")
-                    if pos is not None:
-                        all_other_candidates.append({
-                            "camera": cam_name,
-                            "track_id": tid,
-                            "court_pos": np.asarray(pos, dtype=np.float32),
-                            "center_px": info["center_px"],
-                        })
-
-            matched_ref_ids = set()
-            if all_other_candidates and ref_points:
-                num_refs = len(ref_ids)
-                num_cands = len(all_other_candidates)
-                cost_matrix = np.full((num_refs, num_cands), fill_value=1e6, dtype=np.float32)
-
-                for i, ref_id in enumerate(ref_ids):
-                    if ref_id not in ref_points:
-                        continue
-                    pos_ref = ref_points[ref_id]
-                    for j, cand in enumerate(all_other_candidates):
-                        pos_cand = cand["court_pos"]
-                        if not np.isfinite(pos_ref).all() or not np.isfinite(pos_cand).all():
-                            continue
-                        d = float(np.linalg.norm(pos_ref - pos_cand))
-                        if d <= self.match_distance:
-                            cost_matrix[i, j] = d
-
-                row_ind, col_ind = linear_sum_assignment(cost_matrix)
-
-                for i, j in zip(row_ind, col_ind):
-                    ref_id = ref_ids[i]
-                    cand = all_other_candidates[j]
-                    cost = float(cost_matrix[i, j])
-
-                    if cost >= 1e5:
-                        continue
-
-                    p_a = frame_players["out13"][ref_id]["center_px"]
-                    p_b = cand["center_px"]
-                    cam_name = cand["camera"]
-
-                    xyz = None
-                    if geometry_transform and hasattr(geometry_transform, "triangulate_direct"):
-                        xyz = geometry_transform.triangulate_direct("out13", cam_name, p_a, p_b, calib_cache)
-
-                    if xyz is None:
-                        court_pos = ref_points[ref_id]
-                        xyz = pixel_homography_to_meters(court_pos)
-
-                    matches.append({
-                        "ref_id": ref_id,
-                        "other_id": cand["track_id"],
-                        "other_camera": cam_name,
-                        "distance": cost,
-                        "xyz": xyz,
-                    })
-                    matched_ref_ids.add(ref_id)
-
-            for ref_id in ref_ids:
-                if ref_id not in matched_ref_ids:
-                    court_pos = ref_points.get(ref_id, None)
-                    if court_pos is not None and np.isfinite(court_pos).all():
-                        fallback_xyz = pixel_homography_to_meters(court_pos)
-                    else:
-                        fallback_xyz = np.array([0.0, 0.0, 0.00], dtype=np.float32)
-
-                    matches.append({
-                        "ref_id": ref_id,
-                        "other_id": None,
-                        "other_camera": "direct_court",
-                        "distance": 999.0,
-                        "xyz": fallback_xyz,
-                    })
+        matches = self.fusion_engine.fuse_views(frame_players, calib_cache, geometry_transform)
 
         if is_debug:
-            print(f"-> Totale match generati da assegnare ai 12 slot: {len(matches)}")
+            print(f"-> Totale entità fuse multi-vista generate da assegnare ai 12 slot: {len(matches)}")
 
-        # --- MATCHING DEGLI SLOT CON PERSISTENZA DEL REF_ID ---
         for slot in self.slots:
             slot.assigned_this_frame = False
 
@@ -161,15 +163,23 @@ class PlayerSlotManager:
                     det_xyz = match["xyz"]
                     det_ref_id = match["ref_id"]
 
-                    # Priorità assoluta allo slot che conteneva già lo stesso ref_id
-                    if slot.stale_frames < self.max_stale_frames and slot.current_ref_id == det_ref_id:
-                        slot_cost_matrix[i, j] = 0.0
-                    elif slot.ema_xyz is not None and slot.stale_frames < self.max_stale_frames:
+                    # Calcoliamo la distanza effettiva se lo slot ha già una posizione valida
+                    if slot.ema_xyz is not None and slot.stale_frames < self.max_stale_frames:
                         dist = float(np.linalg.norm(slot.ema_xyz[:2] - det_xyz[:2]))
-                        # Penalità per evitare di cambiare ref_id senza necessità
-                        slot_cost_matrix[i, j] = dist + 5.0
+                        
+                        # CONTROLLO ANTISALTO: se il movimento supera la soglia fisica massima, blocchiamo l'associazione
+                        if dist > self.max_jump_distance_m:
+                            slot_cost_matrix[i, j] = 1e6  # Scartato (troppo lontano)
+                            continue
+
+                        # Se lo slot conteneva già lo stesso ID ed è vicino, costo azzerato o fortemente premiato
+                        if slot.current_ref_id == det_ref_id:
+                            slot_cost_matrix[i, j] = dist * 0.1
+                        else:
+                            slot_cost_matrix[i, j] = dist + 5.0
                     else:
-                        slot_cost_matrix[i, j] = 100.0  # Slot libero/scaduto
+                        # Slot libero o scaduto
+                        slot_cost_matrix[i, j] = 100.0
 
             slot_indices, match_indices = linear_sum_assignment(slot_cost_matrix)
             assigned_match_indices = set()
@@ -184,25 +194,36 @@ class PlayerSlotManager:
 
                 slot.update_position(match["xyz"], new_ref_id=match["ref_id"])
                 slot.current_ref_id = match["ref_id"]
-                slot.current_camera = match["other_camera"]
-                slot.current_other_id = match["other_id"]
-                slot.last_distance = match["distance"]
+                slot.current_camera = "multi_view" if match["view_count"] > 1 else list(match["sources"].keys())[0]
+                slot.current_other_id = match["sources"]
+                slot.last_distance = 0.0
                 slot.stale_frames = 0
                 slot.assigned_this_frame = True
                 assigned_match_indices.add(m_idx)
 
+            # Match non assegnati per via del controllo anti-salto o carenza slot
             unassigned_matches = [m for j, m in enumerate(matches) if j not in assigned_match_indices]
             for match in unassigned_matches:
+                det_xyz = match["xyz"]
+                
+                # Cerca uno slot libero o scaduto
                 available_slot = next((s for s in slot_list if s.stale_frames >= self.max_stale_frames and not s.assigned_this_frame), None)
                 if available_slot is None:
                     available_slot = next((s for s in slot_list if not s.assigned_this_frame), None)
 
                 if available_slot is not None:
+                    # Se lo slot aveva una storia recente, controlliamo che il salto non superi la soglia
+                    if available_slot.ema_xyz is not None:
+                        jump_dist = float(np.linalg.norm(available_slot.ema_xyz[:2] - det_xyz[:2]))
+                        if jump_dist > self.max_jump_distance_m:
+                            # Salto troppo elevato: rifiutiamo l'assegnazione forzata per questo slot!
+                            continue
+
                     available_slot.update_position(match["xyz"], new_ref_id=match["ref_id"])
                     available_slot.current_ref_id = match["ref_id"]
-                    available_slot.current_camera = match["other_camera"]
-                    available_slot.current_other_id = match["other_id"]
-                    available_slot.last_distance = match["distance"]
+                    available_slot.current_camera = "multi_view" if match["view_count"] > 1 else list(match["sources"].keys())[0]
+                    available_slot.current_other_id = match["sources"]
+                    available_slot.last_distance = 0.0
                     available_slot.stale_frames = 0
                     available_slot.assigned_this_frame = True
 
@@ -217,11 +238,7 @@ class PlayerSlotManager:
                 print(f"   [Slot {slot.slot_id}] ref_id={slot.current_ref_id}, stale={slot.stale_frames}, assigned={slot.assigned_this_frame}, xyz={slot.ema_xyz}")
 
             if slot.stale_frames < self.max_stale_frames and slot.ema_xyz is not None:
-                cam_details = {"out13": slot.current_ref_id}
-                if slot.current_camera and slot.current_camera not in ("direct_court", None) and slot.current_other_id is not None:
-                    cam_details[slot.current_camera] = slot.current_other_id
-
-                # Conversione esplicita in liste di float nativi di Python per compatibilità con i renderer
+                cam_details = slot.current_other_id if isinstance(slot.current_other_id, dict) else {"source": slot.current_ref_id}
                 xyz_list = [float(val) for val in slot.ema_xyz]
 
                 current_boxes.append({
@@ -235,8 +252,7 @@ class PlayerSlotManager:
             print(f"-> Box 3D finali restituiti al renderer per il frame {frame_idx}: {len(current_boxes)}\n")
 
         return current_boxes
-
-
+    
 def pixel_homography_to_meters(court_pos: np.ndarray) -> np.ndarray:
     scale = 28.0 / 735.0
     top_left_x, top_left_y = 80.0, 43.0

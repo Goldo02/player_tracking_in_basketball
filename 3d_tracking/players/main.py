@@ -75,7 +75,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
     view_data = {cam: load_predictions(str(data_dir / f"{cam}_all.txt")) for cam in ["out2", "out4", "out13"]}
     
     geometry_processor = GeometryProcessor()
-    slot_manager = PlayerSlotManager(num_slots=12, max_stale_frames=3, match_distance=max_match_distance, debug_frame_limit=debug_frame_limit)
+    slot_manager = PlayerSlotManager(num_slots=12, max_stale_frames=12, match_distance=max_match_distance, debug_frame_limit=debug_frame_limit)
 
     frame_player_boxes = {}
     all_frames = sorted({frame for data in view_data.values() for frame in data.keys()})
@@ -91,6 +91,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
                     view_players[track_id] = info
             frame_players[camera_name] = view_players
 
+        # Ora passiamo tutte le viste al manager che userà la fusione multi-vista
         current_boxes = slot_manager.assign_frame(frame_players, geometry_processor.calib_cache, frame_idx=frame_idx, geometry_transform=geometry_processor)
         frame_player_boxes[frame_idx] = current_boxes
 
