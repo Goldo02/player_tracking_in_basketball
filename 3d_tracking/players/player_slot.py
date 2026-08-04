@@ -121,7 +121,7 @@ class MultiViewHomographyFusion:
                             "camera": cam_name,
                             "track_id": tid,
                             "court_pos": court_pos,
-                            "feet_px": info.get("feet_px")  # Utilizziamo la base dei piedi anziché il centro box
+                            "feet_px": info.get("feet_px")
                         })
 
         if not all_detections:
@@ -158,6 +158,10 @@ class MultiViewHomographyFusion:
                         "court_pos": det["court_pos"]
                     }]
                 })
+
+        # Ordinamento intelligente: i cluster con più telecamere (view_count più alto) 
+        # vengono posizionati in cima, così il taglio ignorerà prima il rumore a vista singola.
+        clusters.sort(key=lambda c: len(c["sources"]), reverse=True)
 
         fused_entities = []
         for cluster in clusters[:12]:
@@ -221,25 +225,24 @@ class PlayerSlotManager:
             slot_cost_matrix = np.full((num_slots, num_matches), fill_value=1e6, dtype=np.float32)
 
             for i, slot in enumerate(slot_list):
-                # Usiamo la predizione del Kalman 3D per l'Hungarian Matching
                 pred_xyz = slot.predict_position() if slot.kalman is not None else None
 
                 for j, match in enumerate(matches):
                     det_xyz = match["xyz"]
-                    det_ref_id = match["ref_id"]
 
                     if pred_xyz is not None and slot.stale_frames < self.max_stale_frames:
+                        # Calcolo della distanza euclidea pura sul piano X-Y
                         dist = float(np.linalg.norm(pred_xyz[:2] - det_xyz[:2]))
                         
+                        # Se la distanza supera il limite fisico di movimento tra un frame e l'altro, blocco l'associazione
                         if dist > self.max_jump_distance_m:
-                            slot_cost_matrix[i, j] = 1e6  
+                            slot_cost_matrix[i, j] = 1e6
                             continue
 
-                        if slot.current_ref_id == det_ref_id:
-                            slot_cost_matrix[i, j] = dist * 0.1
-                        else:
-                            slot_cost_matrix[i, j] = dist + 5.0
+                        # Il costo è unicamente la distanza geometrica dallo spazio predetto
+                        slot_cost_matrix[i, j] = dist
                     else:
+                        # Slot non inizializzati o in stallo profondo hanno un costo di fallback alto
                         slot_cost_matrix[i, j] = 100.0
 
             slot_indices, match_indices = linear_sum_assignment(slot_cost_matrix)
