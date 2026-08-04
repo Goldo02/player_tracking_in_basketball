@@ -103,7 +103,7 @@ class PlayerSlot:
 
 
 class MultiViewHomographyFusion:
-    def __init__(self, match_distance: float = 30.0): 
+    def __init__(self, match_distance: float = 1.5): # Soglia metrica sul campo (es. 1.5 - 2 metri)
         self.match_distance = match_distance
 
     def fuse_views(self, frame_players: dict, calib_cache: Any, geometry_transform: Any) -> List[Dict[str, Any]]:
@@ -127,10 +127,26 @@ class MultiViewHomographyFusion:
         if not all_detections:
             return []
 
+        # TRCCO STRATEGICO: Ordiniamo le detection dando priorità alle telecamere più affidabili.
+        # Mettiamo prima 'out13' (se esiste) e poi le altre. In questo modo i cluster
+        # principali vengono aperti dalla vista di riferimento principale.
+        def camera_priority(det):
+            cam = det["camera"]
+            if cam == "out13":
+                return 0
+            elif cam == "out2":
+                return 1
+            elif cam == "out4":
+                return 2
+            return 3  
+
+        all_detections.sort(key=camera_priority)
+
         clusters = []
         for det in all_detections:
             merged = False
             for cluster in clusters:
+                # Controllo di esclusione: una telecamera non può avere due ID nello stesso cluster
                 if any(s["camera"] == det["camera"] for s in cluster["sources"]):
                     continue
                 
@@ -144,6 +160,7 @@ class MultiViewHomographyFusion:
                         "feet_px": det["feet_px"],
                         "court_pos": det["court_pos"]
                     })
+                    # Ricalcola la posizione centrale del cluster mediando le fonti
                     cluster["court_pos"] = np.mean([s["court_pos"] for s in cluster["sources"]], axis=0)
                     merged = True
                     break
@@ -159,8 +176,8 @@ class MultiViewHomographyFusion:
                     }]
                 })
 
-        # Ordinamento intelligente: i cluster con più telecamere (view_count più alto) 
-        # vengono posizionati in cima, così il taglio ignorerà prima il rumore a vista singola.
+        # Secondo livello di ordinamento: a parità di logica, premiamo i cluster 
+        # che hanno più viste (multivista confermata) prima di tagliare a 12.
         clusters.sort(key=lambda c: len(c["sources"]), reverse=True)
 
         fused_entities = []
