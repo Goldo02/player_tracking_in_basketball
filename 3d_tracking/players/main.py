@@ -75,6 +75,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
     view_data = {cam: load_predictions(str(data_dir / f"{cam}_all.txt")) for cam in ["out2", "out4", "out13"]}
     
     geometry_processor = GeometryProcessor()
+    # Impostiamo max_stale_frames a 12 come richiesto
     slot_manager = PlayerSlotManager(num_slots=12, max_stale_frames=12, match_distance=max_match_distance, debug_frame_limit=debug_frame_limit)
 
     frame_player_boxes = {}
@@ -88,10 +89,15 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
             view_players = {}
             for track_id, info in view_data[camera_name].get(frame_idx, {}).items():
                 if "court_pos" in info:
-                    view_players[track_id] = info
+                    # Inseriamo esplicitamente feet_px e center_px nel dizionario passato alla fusione
+                    view_players[track_id] = {
+                        "court_pos": info["court_pos"],
+                        "feet_px": info.get("foot_px"),
+                        "center_px": info.get("center_px")
+                    }
             frame_players[camera_name] = view_players
 
-        # Ora passiamo tutte le viste al manager che userà la fusione multi-vista
+        # Passiamo tutte le viste al manager che userà la fusione multi-vista e il Kalman 3D
         current_boxes = slot_manager.assign_frame(frame_players, geometry_processor.calib_cache, frame_idx=frame_idx, geometry_transform=geometry_processor)
         frame_player_boxes[frame_idx] = current_boxes
 
@@ -101,7 +107,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
 def parse_args():
     parser = argparse.ArgumentParser(description="Triangolazione 3D dei giocatori da viste multiple.")
     parser.add_argument("--tracking", type=str, default="tracking_02", help="Nome della cartella di tracking")
-    parser.add_argument("--match-distance", type=float, default=20.0, help="Soglia massima di distanza in pixel")
+    parser.add_argument("--match-distance", type=float, default=35.0, help="Soglia massima di distanza in pixel")
     parser.add_argument("--max-frames", type=int, default=None, help="Esegue l'algoritmo fino a questo numero di frame")
     parser.add_argument("--debug-frame-limit", type=int, default=3, help="Stampa il dettaglio dei primi N frame")
     parser.add_argument("--output", type=str, default="players_3d_tracking.html", help="File HTML di output")

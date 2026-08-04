@@ -3,6 +3,64 @@ from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
 from scipy.optimize import linear_sum_assignment
 
+class KalmanFilter3D:
+    """Filtro di Kalman 3D a velocità costante per lo stato [x, y, z, vx, vy, vz] con vincolo sul pavimento (Z >= 0)."""
+    def __init__(self, initial_xyz: np.ndarray):
+        self.state = np.zeros((6, 1), dtype=np.float32)
+        safe_init = initial_xyz.copy()
+        safe_init[2] = max(safe_init[2], 0.0)
+        self.state[0:3, 0] = safe_init
+        
+        # Matrice di transizione dello stato (A) - Modello a velocità costante
+        self.F = np.eye(6, dtype=np.float32)
+        for i in range(3):
+            self.F[i, i + 3] = 1.0  # x = x + vx * dt
+
+        # Matrice di misura (H) - osserviamo x, y, z
+        self.H = np.zeros((3, 6), dtype=np.float32)
+        for i in range(3):
+            self.H[i, i] = 1.0
+
+        self.P = np.eye(6, dtype=np.float32) * 10.0
+        self.Q = np.eye(6, dtype=np.float32) * 0.1
+        self.Q[3:, 3:] *= 0.5
+        self.R = np.eye(3, dtype=np.float32) * 1.0
+
+    def _apply_floor_constraint(self):
+        """Impedisce alla coordinata Z di andare sotto il pavimento (Z >= 0.0)."""
+        if self.state[2, 0] < 0.0:
+            self.state[2, 0] = 0.0
+            if self.state[5, 0] < 0.0:
+                self.state[5, 0] = 0.0
+
+    def predict(self) -> np.ndarray:
+        self.state = np.dot(self.F, self.state)
+        self.P = np.dot(np.dot(self.F, self.P), self.F.T) + self.Q
+        self._apply_floor_constraint()
+        return self.state[0:3, 0].copy()
+
+    def correct(self, measurement: np.ndarray):
+        z = np.asarray(measurement, dtype=np.float32).reshape(3, 1)
+        z[2, 0] = max(z[2, 0], 0.0)
+        
+        y = z - np.dot(self.H, self.state)
+        S = np.dot(np.dot(self.H, self.P), self.H.T) + self.R
+        try:
+            K = np.dot(np.dot(self.P, self.H.T), np.linalg.inv(S))
+        except np.linalg.LinAlgError:
+            K = np.zeros((6, 3), dtype=np.float32)
+
+        self.state = self.state + np.dot(K, y)
+        I = np.eye(6, dtype=np.float32)
+        self.P = np.dot(np.dot(I - np.dot(K, self.H), self.P), (I - np.dot(K, self.H)).T) + np.dot(np.dot(K, self.R), K.T)
+        self._apply_floor_constraint()
+
+    def get_position(self) -> np.ndarray:
+        pos = self.state[0:3, 0].copy()
+        pos[2] = max(pos[2], 0.0)
+        return pos
+
+
 @dataclass
 class PlayerSlot:
     slot_id: int
@@ -10,32 +68,37 @@ class PlayerSlot:
     current_camera: Optional[str] = None
     current_other_id: Optional[int] = None
     xyz: Optional[np.ndarray] = None
-    ema_xyz: Optional[np.ndarray] = None  # Posizione filtrata con EMA
     last_distance: Optional[float] = None
     stale_frames: int = 0
     assigned_this_frame: bool = False
     
-    # Parametro alfa per il filtro EMA (0.3 = reattivo e fluido)
-    ema_alpha: float = 0.3
+    kalman: Optional[Any] = None  # Filtro di Kalman 3D (sostituisce l'EMA)
 
     def update_position(self, new_xyz: np.ndarray, new_ref_id: Optional[int]):
-        """Aggiorna la posizione applicando l'EMA o resettandola se il ref_id cambia."""
         self.xyz = new_xyz
-        
-        # Se lo slot cambia giocatore (ref_id) o era inattivo, resetta l'EMA immediatamente
-        if self.current_ref_id != new_ref_id or self.ema_xyz is None or self.stale_frames >= 5:
-            self.ema_xyz = np.asarray(new_xyz, dtype=np.float32).copy()
+        if self.current_ref_id != new_ref_id or self.kalman is None or self.stale_frames >= 12:
+            self.kalman = KalmanFilter3D(new_xyz)
         else:
-            self.ema_xyz = (self.ema_alpha * new_xyz) + ((1.0 - self.ema_alpha) * self.ema_xyz)
+            self.kalman.correct(new_xyz)
+
+    def predict_position(self) -> Optional[np.ndarray]:
+        if self.kalman is not None:
+            return self.kalman.predict()
+        return self.xyz
+
+    def get_current_xyz(self) -> Optional[np.ndarray]:
+        if self.kalman is not None:
+            return self.kalman.get_position()
+        return self.xyz
 
     def reset(self):
         self.current_ref_id = None
         self.current_camera = None
         self.current_other_id = None
         self.xyz = None
-        self.ema_xyz = None
+        self.kalman = None
         self.last_distance = None
-        self.stale_frames = 5
+        self.stale_frames = 12
         self.assigned_this_frame = False
 
 
@@ -58,7 +121,7 @@ class MultiViewHomographyFusion:
                             "camera": cam_name,
                             "track_id": tid,
                             "court_pos": court_pos,
-                            "center_px": info.get("center_px")
+                            "feet_px": info.get("feet_px")  # Utilizziamo la base dei piedi anziché il centro box
                         })
 
         if not all_detections:
@@ -78,7 +141,7 @@ class MultiViewHomographyFusion:
                     cluster["sources"].append({
                         "camera": det["camera"],
                         "track_id": det["track_id"],
-                        "center_px": det["center_px"],
+                        "feet_px": det["feet_px"],
                         "court_pos": det["court_pos"]
                     })
                     cluster["court_pos"] = np.mean([s["court_pos"] for s in cluster["sources"]], axis=0)
@@ -91,7 +154,7 @@ class MultiViewHomographyFusion:
                     "sources": [{
                         "camera": det["camera"],
                         "track_id": det["track_id"],
-                        "center_px": det["center_px"],
+                        "feet_px": det["feet_px"],
                         "court_pos": det["court_pos"]
                     }]
                 })
@@ -101,17 +164,19 @@ class MultiViewHomographyFusion:
             sources_map = {s["camera"]: s["track_id"] for s in cluster["sources"]}
             
             xyz = None
+            # Triangolazione multi-vista basata sui piedi se ci sono almeno 2 telecamere
             if geometry_transform and hasattr(geometry_transform, "triangulate_direct"):
                 cam_list = list(sources_map.keys())
                 if len(cam_list) >= 2:
                     cam_a = "out13" if "out13" in cam_list else cam_list[0]
                     cam_b = [c for c in cam_list if c != cam_a][0]
                     
-                    p_a = next(s["center_px"] for s in cluster["sources"] if s["camera"] == cam_a)
-                    p_b = next(s["center_px"] for s in cluster["sources"] if s["camera"] == cam_b)
+                    p_a = next(s["feet_px"] for s in cluster["sources"] if s["camera"] == cam_a)
+                    p_b = next(s["feet_px"] for s in cluster["sources"] if s["camera"] == cam_b)
                     
                     xyz = geometry_transform.triangulate_direct(cam_a, cam_b, p_a, p_b, calib_cache)
 
+            # Fallback su omografia se c'è 1 sola vista o fallisce la triangolazione
             if xyz is None:
                 xyz = pixel_homography_to_meters(cluster["court_pos"])
 
@@ -129,7 +194,7 @@ class MultiViewHomographyFusion:
 
 
 class PlayerSlotManager:
-    def __init__(self, num_slots=12, max_stale_frames=5, match_distance=30.0, max_jump_distance_m=1.0, debug_frame_limit=300):
+    def __init__(self, num_slots=12, max_stale_frames=12, match_distance=30.0, max_jump_distance_m=1.5, debug_frame_limit=300):
         self.num_slots = num_slots
         self.max_stale_frames = max_stale_frames
         self.match_distance = match_distance
@@ -145,9 +210,6 @@ class PlayerSlotManager:
 
         matches = self.fusion_engine.fuse_views(frame_players, calib_cache, geometry_transform)
 
-        if is_debug:
-            print(f"-> Totale entità fuse multi-vista generate da assegnare ai 12 slot: {len(matches)}")
-
         for slot in self.slots:
             slot.assigned_this_frame = False
 
@@ -159,26 +221,25 @@ class PlayerSlotManager:
             slot_cost_matrix = np.full((num_slots, num_matches), fill_value=1e6, dtype=np.float32)
 
             for i, slot in enumerate(slot_list):
+                # Usiamo la predizione del Kalman 3D per l'Hungarian Matching
+                pred_xyz = slot.predict_position() if slot.kalman is not None else None
+
                 for j, match in enumerate(matches):
                     det_xyz = match["xyz"]
                     det_ref_id = match["ref_id"]
 
-                    # Calcoliamo la distanza effettiva se lo slot ha già una posizione valida
-                    if slot.ema_xyz is not None and slot.stale_frames < self.max_stale_frames:
-                        dist = float(np.linalg.norm(slot.ema_xyz[:2] - det_xyz[:2]))
+                    if pred_xyz is not None and slot.stale_frames < self.max_stale_frames:
+                        dist = float(np.linalg.norm(pred_xyz[:2] - det_xyz[:2]))
                         
-                        # CONTROLLO ANTISALTO: se il movimento supera la soglia fisica massima, blocchiamo l'associazione
                         if dist > self.max_jump_distance_m:
-                            slot_cost_matrix[i, j] = 1e6  # Scartato (troppo lontano)
+                            slot_cost_matrix[i, j] = 1e6  
                             continue
 
-                        # Se lo slot conteneva già lo stesso ID ed è vicino, costo azzerato o fortemente premiato
                         if slot.current_ref_id == det_ref_id:
                             slot_cost_matrix[i, j] = dist * 0.1
                         else:
                             slot_cost_matrix[i, j] = dist + 5.0
                     else:
-                        # Slot libero o scaduto
                         slot_cost_matrix[i, j] = 100.0
 
             slot_indices, match_indices = linear_sum_assignment(slot_cost_matrix)
@@ -201,22 +262,19 @@ class PlayerSlotManager:
                 slot.assigned_this_frame = True
                 assigned_match_indices.add(m_idx)
 
-            # Match non assegnati per via del controllo anti-salto o carenza slot
             unassigned_matches = [m for j, m in enumerate(matches) if j not in assigned_match_indices]
             for match in unassigned_matches:
                 det_xyz = match["xyz"]
                 
-                # Cerca uno slot libero o scaduto
                 available_slot = next((s for s in slot_list if s.stale_frames >= self.max_stale_frames and not s.assigned_this_frame), None)
                 if available_slot is None:
                     available_slot = next((s for s in slot_list if not s.assigned_this_frame), None)
 
                 if available_slot is not None:
-                    # Se lo slot aveva una storia recente, controlliamo che il salto non superi la soglia
-                    if available_slot.ema_xyz is not None:
-                        jump_dist = float(np.linalg.norm(available_slot.ema_xyz[:2] - det_xyz[:2]))
+                    pred_xyz = available_slot.predict_position() if available_slot.kalman is not None else None
+                    if pred_xyz is not None:
+                        jump_dist = float(np.linalg.norm(pred_xyz[:2] - det_xyz[:2]))
                         if jump_dist > self.max_jump_distance_m:
-                            # Salto troppo elevato: rifiutiamo l'assegnazione forzata per questo slot!
                             continue
 
                     available_slot.update_position(match["xyz"], new_ref_id=match["ref_id"])
@@ -231,15 +289,17 @@ class PlayerSlotManager:
         for slot in self.slots:
             if not slot.assigned_this_frame:
                 slot.stale_frames += 1
-                if slot.stale_frames >= self.max_stale_frames:
+                if slot.stale_frames < self.max_stale_frames and slot.kalman is not None:
+                    slot.kalman.predict()  # Avanza l'inerzia del Kalman in background per l'Hungarian
+                elif slot.stale_frames >= self.max_stale_frames:
                     slot.reset()
             
-            if is_debug:
-                print(f"   [Slot {slot.slot_id}] ref_id={slot.current_ref_id}, stale={slot.stale_frames}, assigned={slot.assigned_this_frame}, xyz={slot.ema_xyz}")
-
-            if slot.stale_frames < self.max_stale_frames and slot.ema_xyz is not None:
+            current_xyz = slot.get_current_xyz()
+            
+            # Mostriamo il box a schermo SOLO se lo slot è stato effettivamente assegnato in questo frame
+            if slot.assigned_this_frame and current_xyz is not None:
                 cam_details = slot.current_other_id if isinstance(slot.current_other_id, dict) else {"source": slot.current_ref_id}
-                xyz_list = [float(val) for val in slot.ema_xyz]
+                xyz_list = [float(val) for val in current_xyz]
 
                 current_boxes.append({
                     "id": f"slot_{slot.slot_id}",
@@ -247,9 +307,6 @@ class PlayerSlotManager:
                     "cam_details": cam_details,
                     "xyz": xyz_list
                 })
-
-        if is_debug:
-            print(f"-> Box 3D finali restituiti al renderer per il frame {frame_idx}: {len(current_boxes)}\n")
 
         return current_boxes
     
@@ -261,5 +318,4 @@ def pixel_homography_to_meters(court_pos: np.ndarray) -> np.ndarray:
     center_px_y = top_left_y + (court_height_px / 2.0)
     mx = (center_px_x - court_pos[0]) * scale
     my = -(center_px_y - court_pos[1]) * scale
-    # Posizione Z impostata di default a 0.90 m per evitare il clipping col pavimento
     return np.array([np.clip(mx, -18.0, 18.0), np.clip(my, -12.0, 12.0), 0.00], dtype=np.float32)
