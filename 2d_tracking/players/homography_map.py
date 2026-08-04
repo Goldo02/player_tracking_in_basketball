@@ -204,6 +204,13 @@ class HomographyMap:
 
         # Riconversione in lista di tuple/liste standard (x, y)
         mapped_points = pts_court.reshape(-1, 2).tolist()
+
+        # Inversione/specchiamento degli assi X e Y per le telecamere slave (out4 e out2)
+        if view_type in ["out2", "out4"]:
+            court_width = 895.0
+            court_height = 480.0
+            mapped_points = [[court_width - x, court_height - y] for x, y in mapped_points]
+
         return mapped_points
 
 if __name__ == "__main__":
