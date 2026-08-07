@@ -16,10 +16,11 @@ sys.path.append(str(PROJECT_ROOT / "2d_tracking" / "players"))
 from visualizer import Visualizer
 from utils import BoundingBoxDetection
 
-# Importazione delle nuove classi refactorizzate
+# Importazione delle classi refactorizzate e dell'exporter sicuro
 from player_slot import PlayerSlotManager
 from geometry_transform import GeometryProcessor
 from scene_renderer import SceneRenderer
+from evaluation_utils import MOTChallengeResultExporter
 
 FPS = 25
 FRAME_DURATION_MS = int(1000 / FPS)
@@ -75,8 +76,9 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
     view_data = {cam: load_predictions(str(data_dir / f"{cam}_all.txt")) for cam in ["out2", "out4", "out13"]}
     
     geometry_processor = GeometryProcessor()
-    # Impostiamo max_stale_frames a 12 come richiesto
     slot_manager = PlayerSlotManager(num_slots=12, max_stale_frames=12, match_distance=max_match_distance, debug_frame_limit=debug_frame_limit)
+    
+    exporter = MOTChallengeResultExporter()
 
     frame_player_boxes = {}
     all_frames = sorted({frame for data in view_data.values() for frame in data.keys()})
@@ -89,7 +91,6 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
             view_players = {}
             for track_id, info in view_data[camera_name].get(frame_idx, {}).items():
                 if "court_pos" in info:
-                    # Inseriamo esplicitamente feet_px e center_px nel dizionario passato alla fusione
                     view_players[track_id] = {
                         "court_pos": info["court_pos"],
                         "feet_px": info.get("foot_px"),
@@ -97,9 +98,13 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
                     }
             frame_players[camera_name] = view_players
 
-        # Passiamo tutte le viste al manager che userà la fusione multi-vista e il Kalman 3D
         current_boxes = slot_manager.assign_frame(frame_players, geometry_processor.calib_cache, frame_idx=frame_idx, geometry_transform=geometry_processor)
         frame_player_boxes[frame_idx] = current_boxes
+
+        exporter.add_tracks(frame_idx, current_boxes)
+
+    clip_name = tracking_name.replace("eval_data_", "") if tracking_name.startswith("eval_data_") else tracking_name
+    exporter.save(clip_name, tracker_name="baseline_bytetrack")
 
     return defaultdict(list), frame_player_boxes
 
