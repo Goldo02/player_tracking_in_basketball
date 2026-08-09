@@ -152,7 +152,8 @@ class BallTrackerEvaluator:
         self.tracking_frame_offset = tracking_frame_offset
         
         if self.video_path:
-            os.makedirs(self.debug_output_dir, exist_ok=True)
+            pass
+            #os.makedirs(self.debug_output_dir, exist_ok=True)
             
         self.df_tracking = None
         self.df_gt = None

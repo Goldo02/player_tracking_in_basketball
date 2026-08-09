@@ -4,6 +4,9 @@ import torch
 import torchreid
 import os
 from typing import List
+import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Assicurati che i moduli necessari siano importati correttamente
 from utils import BoundingBoxDetection
@@ -99,11 +102,11 @@ class ReIDWrapper:
         return final_embeddings
 
 if __name__ == "__main__":
-    video_path = "./dataset/tracking_02/out13.mp4"
+    video_path = "../../dataset/tracking_02/out13.mp4"
     video_filename = os.path.basename(video_path)
     
     processor = VideoProcessor(video_path, "Video Processing", False)
-    detector = YoloDetector("./models/yolo_persons_detector.pt")
+    detector = YoloDetector("../../models/yolo_persons_detector.pt")
     roi_filter = RoiFilter(video_filename)
     
     # Inizializzazione della classe wrapper del modello di Re-ID

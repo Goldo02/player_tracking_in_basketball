@@ -6,9 +6,13 @@ import torch
 import mobileclip
 from tqdm import tqdm
 from PIL import Image
+import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 from video_utils import VideoProcessor, VideoBuffer
+from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
 from detection import YoloDetector, RoiFilter
-from utils import FrameDrawer
 
 class SupervisedZeroShotJerseyColorClassifier:
     def __init__(self, model_name="mobileclip_s2", checkpoint_path=None, device="cuda"):
@@ -142,7 +146,7 @@ class SupervisedZeroShotJerseyColorClassifier:
         return predictions.tolist(), similarity.cpu().numpy()
 
 if __name__ == "__main__":
-    video_path = "./dataset/tracking_02/out13.mp4"
+    video_path = "../../dataset/tracking_02/out13.mp4"
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     classifier = SupervisedZeroShotJerseyColorClassifier(device=device)

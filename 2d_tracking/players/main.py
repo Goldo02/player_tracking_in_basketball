@@ -42,63 +42,68 @@ def setup_components(pipeline_name, video_path):
     
     # 1. Baseline ByteTrack
     if pipeline_name == "baseline_bytetrack":
-        tracker = PersonTrackerOnly(tracker_config="custom_bytetrack.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_bytetrack.yaml", pipeline_name=pipeline_name)
+        
+    # 1b. ByteTrack + Slot Manager (Distanza)
+    elif pipeline_name == "bytetrack_slot_dist":
+        tracker = PersonTrackerOnly(tracker_config="custom_bytetrack.yaml", pipeline_name=pipeline_name)
+        slot_manager = DistanceSlotManager(num_slots=12)
         
     # 2. Baseline BoTSORT (Pre-trained)
     elif pipeline_name == "baseline_botsort":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         
     # 2b. Baseline DeepOCSORT (Pre-trained)
     elif pipeline_name == "baseline_deepocsort":
-        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml", pipeline_name=pipeline_name)
         
     # 3. BoTSORT / DeepOCSORT + MobileCLIP
     elif pipeline_name == "botsort_mobileclip":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         jersey_classifier = JerseyColorClassifier()
     elif pipeline_name == "deepocsort_mobileclip":
-        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml", pipeline_name=pipeline_name)
         jersey_classifier = JerseyColorClassifier()
         
     # 4. BoTSORT / DeepOCSORT + My Re-ID
     elif pipeline_name == "botsort_my_reid":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
     elif pipeline_name == "deepocsort_my_reid":
-        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         
     # 5. BoTSORT / DeepOCSORT + My Re-ID + FixedSlot (Distanza)
     elif pipeline_name == "botsort_reid_slot_dist":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceSlotManager(num_slots=12)
     elif pipeline_name == "deepocsort_reid_slot_dist":
-        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_deepocsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceSlotManager(num_slots=12)
 
     # 6. BoTSORT + My Re-ID + FixedSlot (Distanza + OSNET)
     elif pipeline_name == "botsort_reid_slot_dist_osnet":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceOSNETSlotManager(num_slots=12)
 
     # 7. BoTSORT + My Re-ID + FixedSlot (Distanza + Team)
     elif pipeline_name == "botsort_reid_slot_dist_team":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = DistanceTeamSlotManager(num_slots=12)
 
     # 8. BoTSORT + My Re-ID + FixedSlot (Full Features)
     elif pipeline_name == "botsort_reid_slot_full":
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         re_id_wrapper = ReIDWrapper(weights_path=re_id_path)
         slot_manager = FullFeatureSlotManager(num_slots=12)
         
     else:
         # Fallback di sicurezza
-        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml")
+        tracker = PersonTrackerOnly(tracker_config="custom_botsort.yaml", pipeline_name=pipeline_name)
         
     return detector, tracker, re_id_wrapper, jersey_classifier, slot_manager, roi_filter
 

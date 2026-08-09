@@ -108,7 +108,7 @@ def parse_args():
                         help="Percorso della cartella contenente le etichette YOLO GT.")
     parser.add_argument("--output-crops-dir", type=str, default="./tmp_output/extracted_ball_gt_crops/",
                         help="Cartella dove salvare i crop ritagliati del pallone per ispezione.")
-    parser.add_argument("--prototype-path", type=str, default="./tmp_output/ball_hsv_prototype.pkl",
+    parser.add_argument("--prototype-path", type=str, default="../../models/ball_hsv_prototype.pkl",
                         help="Percorso di salvataggio del file prototipo (es. .pkl o .npz).")
     parser.add_argument("--ball-class-id", type=int, default=0,
                         help="ID di classe YOLO corrispondente al pallone (default: 0).")
@@ -121,7 +121,7 @@ def build_and_save_ball_prototype(
     images_dir: str = "../../dataset/tracking_02/images/",
     labels_dir: str = "../../dataset/tracking_02/labels/",
     output_crops_dir: str = "./tmp_output/extracted_ball_gt_crops/",
-    prototype_path: str = "./tmp_output/ball_hsv_prototype.pkl",
+    prototype_path: str = "../../models/ball_hsv_prototype.pkl",
     ball_class_id: int = 0,
     margin_ratio: float = 0.25
 ):

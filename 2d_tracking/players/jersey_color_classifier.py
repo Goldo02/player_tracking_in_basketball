@@ -10,6 +10,12 @@ import argparse
 from typing import List
 from collections import defaultdict, deque
 from tqdm import tqdm
+import sys
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from video_utils import VideoProcessor, VideoBuffer
+from utils import BoundingBoxDetection, BoundingBoxTracking, FrameDrawer
+from detection import YoloDetector, RoiFilter
 
 class JerseyColorClassifier:
     def __init__(self, model_name="mobileclip_s2", device="cpu"):
@@ -133,9 +139,16 @@ class JerseyColorClassifier:
             print("⚠️ Nessun embedding valido.")
 
     def classify_person(self, frame, bboxes):
-        if not self.is_fitted: return [0] * len(bboxes)
+        if not self.is_fitted or not bboxes: 
+            return [0] * len(bboxes)
+        
         self._ensure_cluster_tools()
         feats, _ = self.extract_embeddings_and_crops(frame, bboxes)
+        
+        # Controllo di sicurezza: se feats è vuoto o non ha elementi validi
+        if feats.size == 0 or len(feats) == 0:
+            return [0] * len(bboxes)
+            
         reduced = self.reducer.transform(feats)
         return self.clusterer.predict(reduced)
 
@@ -342,13 +355,13 @@ if __name__ == "__main__":
     parser.add_argument("--save-data", action="store_true")
     args = parser.parse_args()
 
-    video_path = "./dataset/tracking_01/out13.mp4"
+    video_path = "../../dataset/tracking_02/out13.mp4"
     save_dir = "./tmp_output/extracted_data/"
     if args.save_data: os.makedirs(save_dir, exist_ok=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     jersey_classifier = JerseyColorClassifier(device=device)
-    detector = YoloDetector("./models/yolo_persons_detector.pt")
+    detector = YoloDetector("../../models/yolo_persons_detector.pt")
     roi_filter = RoiFilter(os.path.basename(video_path))
     
     cap_temp = cv2.VideoCapture(video_path)

@@ -69,7 +69,7 @@ class BallTrackingConfig:
 
     # Parametri per il filtro colore HSV
     use_color_filter: bool = True
-    color_prototype_path: str = "ball_hsv_prototype.pkl"
+    color_prototype_path: str = "../../models/ball_hsv_prototype.pkl"
     color_similarity_threshold: float = 0.15
 
     min_static_frames: int = 2
@@ -150,8 +150,7 @@ class BallTracking:
             base_dir = os.path.dirname(os.path.abspath(__file__))
             candidates_paths = [
                 proto_path,
-                os.path.join(base_dir, proto_path),
-                os.path.join(base_dir, "tmp_output", os.path.basename(proto_path))
+                os.path.join(base_dir, proto_path)
             ]
             found_path = next((p for p in candidates_paths if os.path.exists(p)), None)
             

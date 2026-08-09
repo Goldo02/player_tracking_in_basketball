@@ -4,7 +4,7 @@ import numpy as np
 from typing import Generator
 
 class VideoBuffer:
-    def __init__(self, output_path: str, fps: float = 30.0, buffer_dir: str = "buffer_chunks"):
+    def __init__(self, output_path: str, fps: float = 30.0, buffer_dir: str = "./tmp_output/buffer_chunks"):
         self.output_path = output_path
         self.fps = fps
         self.buffer_dir = buffer_dir

@@ -240,7 +240,9 @@ if __name__ == "__main__":
     print(f"🔎 Analisi cartella di valutazione: {clip_dir_path}")
 
     trackers_to_evaluate = [
-        "baseline_bytetrack"
+        "baseline_bytetrack",
+        "baseline_botsort",
+        "baseline_deepocsort"
     ]
 
     for tracker in trackers_to_evaluate:

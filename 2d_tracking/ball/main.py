@@ -121,14 +121,18 @@ class BallTrackingOrchestrator:
             if last_frame is not None and last_frame_idx is not None:
                 full_trajectory_frame = last_frame.copy()
                 full_trajectory_drawer = FrameDrawer(full_trajectory_frame)
+                
+                # Richiamiamo draw_ball passando esplicitamente il dizionario globale dei trails offline
                 full_trajectory_drawer.draw_ball(
-                    tracked_ball=last_tracked_ball,
-                    detections=last_detections,
-                    trails=offline_trails,
+                    tracked_ball=None,
+                    detections=[],
+                    trajectory_manager=None,
                     frame_idx=last_frame_idx,
                     min_detection_score=self.config.min_detection_score,
-                    trail_max_points=None,
+                    trails=offline_trails[0], # O la lista completa estratta
+                    trail_max_points=999999,  # <--- FORZIAMO IL DISEGNO COMPLETO SOLO QUI
                 )
+                
                 full_trajectory_image_path = os.path.splitext(output_video_path)[0] + "_full_trajectory.jpg"
                 cv2.imwrite(full_trajectory_image_path, full_trajectory_drawer.get_frame())
                 print(f"[{self.view_name.upper()}] Ultimo frame con traiettoria completa salvato in: {full_trajectory_image_path}")

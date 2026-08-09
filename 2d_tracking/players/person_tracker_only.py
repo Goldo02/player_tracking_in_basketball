@@ -26,37 +26,56 @@ from ultralytics.trackers import DeepOCSORT, BYTETracker
 
 class PersonTrackerOnly:
     class _CustomEncoder:
-        """Encoder fittizio interno per ritornare direttamente le feature pre-calcolate."""
+        def __init__(self):
+            self.current_feats = None
 
         def __call__(self, img, bboxes=None):
-            return img
+            # Restituisce direttamente le feature esterne che gli abbiamo fornito nel frame corrente
+            if self.current_feats is not None:
+                return self.current_feats
+            return np.empty((0, 512), dtype=np.float32)
 
     def __init__(
         self,
         tracker_config: str = "custom_botsort.yaml",
         person_class_id: int = 1,
+        pipeline_name: str = "baseline", 
     ):
         self.person_class_id = person_class_id
+        self.pipeline_name = pipeline_name.lower()
 
-        # Lettura del file di configurazione YAML per determinare il tipo di tracker
         with open(tracker_config, "r") as f:
             config_dict = yaml.safe_load(f)
 
         tracker_type = config_dict.get("tracker_type", "botsort").lower()
         args_ns = SimpleNamespace(**config_dict)
 
-        # Inizializzazione dinamica del tracker (supporto per ByteTrack, DeepOCSORT e BoT-SORT)
         if tracker_type in ("bytetrack", "byte"):
             self.tracker = BYTETracker(args=args_ns)
+            self.use_external_encoder = False
         elif tracker_type in ("deep_ocsort", "deepocsort"):
             self.tracker = DeepOCSORT(args=args_ns)
+            self.use_external_encoder = False
         else:
-            # BoT-SORT come comportamento di default
             self.tracker = BOTSORT(args=args_ns)
-            if hasattr(self.tracker, "encoder"):
-                self.tracker.encoder = self._CustomEncoder()
+            
+            # REGOLA RIGIDA BASATA SUL NOME DELLA PIPELINE:
+            # - Se il nome contiene "baseline", usiamo il Re-ID nativo di BoT-SORT (ONNX interno)
+            # - Altrimenti (es. botsort_my_reid), usiamo il TUO encoder personalizzato esterno
+            is_baseline = "baseline" in self.pipeline_name
+            
+            if is_baseline:
+                self.use_external_encoder = False
+                if hasattr(self.tracker, "encoder") and self.tracker.encoder is not None:
+                    print(f"✅ [CONFERMA RE-ID NATIVO] Pipeline baseline attiva. Trovato encoder nativo: {type(self.tracker.encoder)}")
+                else:
+                    print("⚠️ [ATTENZIONE] Pipeline baseline ma l'encoder nativo di BoT-SORT è assente o None!")
+            else:
+                self.use_external_encoder = True
+                if hasattr(self.tracker, "encoder"):
+                    self.tracker.encoder = self._CustomEncoder()
+                print(f"✅ [CONFERMA RE-ID CUSTOM] Pipeline '{self.pipeline_name}' attiva. Iniettato _CustomEncoder per le tue feature esterne.")
 
-        # Memoria interna per mantenere lo storico degli ID tracciati
         self.map_allowed_track_ids = set()
 
     def track(
@@ -65,15 +84,14 @@ class PersonTrackerOnly:
         detections: List["BoundingBoxDetection"],
         feats: np.ndarray = None,
     ) -> List["BoundingBoxTracking"]:
-        """Riceve le detection calcolate esternamente e aggiorna lo stato interno del tracker.
-
-        Returns:
-            List[BoundingBoxTracking]: La lista delle tracce attive nel frame corrente.
-        """
+        
         frame_height, frame_width = frame.shape[:2]
 
-        if feats is None:
-            feats = np.empty((0, 512), dtype=np.float32)
+        # print(f"\n[DEBUG TRACK] Ricevute {len(detections)} detection in ingresso.")
+        # if feats is not None:
+        #     print(f"[DEBUG TRACK] Ricevute feature esterne di shape: {feats.shape}")
+        # else:
+        #     print(f"[DEBUG TRACK] Nessuna feature esterna ricevuta (feats è None).")
 
         if len(detections) == 0:
             combined_data = np.empty((0, 6), dtype=np.float32)
@@ -91,11 +109,26 @@ class PersonTrackerOnly:
             boxes=combined_data, orig_shape=(frame_height, frame_width)
         )
 
-        # Gestione parametrica dell'aggiornamento in base al tracker attivo
-        if isinstance(self.tracker, BYTETracker):
-            tracks = self.tracker.update(fake_boxes, frame)
-        else:
-            tracks = self.tracker.update(fake_boxes, frame, feats=feats)
+        # Se usiamo l'encoder custom, passiamo le tue feature esterne
+        if self.use_external_encoder and hasattr(self.tracker, "encoder") and isinstance(self.tracker.encoder, self._CustomEncoder):
+            self.tracker.encoder.current_feats = feats if feats is not None else np.empty((0, 512), dtype=np.float32)
+
+        # Esecuzione dell'update con blocco protetto
+        try:
+            if isinstance(self.tracker, BYTETracker) or not self.use_external_encoder:
+                tracks = self.tracker.update(fake_boxes, frame)
+            else:
+                tracks = self.tracker.update(fake_boxes, frame, feats=feats)
+        except Exception as e:
+            print(f"❌ [ERRORE CRITICO TRACKER] Eccezione durante l'update: {e}")
+            import traceback
+            traceback.print_exc()
+            tracks = []
+
+        # print(f"[DEBUG TRACKER] Tracce grezze restituite dal modulo Ultralytics: {len(tracks)}")
+        # if len(tracks) > 0:
+        #     for i, t in enumerate(tracks):
+        #         print(f"   -> Traccia {i}: id={int(t[4])}, cls={int(t[6])} (attesa: {self.person_class_id})")
 
         tracked_boxes = []
         current_frame_ids = []
@@ -107,20 +140,17 @@ class PersonTrackerOnly:
                 )
                 current_frame_ids.append(int(t[4]))
 
-        # Aggiornamento automatico dello storico interno degli ID
         self.map_allowed_track_ids.update(current_frame_ids)
 
         return tracked_boxes
 
     def get_all_track_states(self, include_lost: bool = True) -> Dict[int, dict]:
-        """Metodo di alto livello che incapsula la logica degli stati nativi sfruttando la memoria interna."""
         return self.get_track_native_states(
             allowed_ids=list(self.map_allowed_track_ids),
             include_lost=include_lost,
         )
 
     def _iter_native_stracks(self, include_lost: bool = True):
-        """Metodo di supporto per iterare sui pool di tracce interne."""
         for strack in getattr(self.tracker, "tracked_stracks", []):
             yield self.tracker, strack
         if include_lost:
@@ -139,30 +169,38 @@ class PersonTrackerOnly:
             return "Removed"
         return str(state)
 
-    def _safe_track_geometry(
-        self, strack
-    ) -> Tuple[
-        Tuple[float, float],
-        Tuple[float, float],
-        Tuple[float, float, float, float],
-    ]:
-        """Estrae centro, piedi e bbox dalla geometria nativa del tracker."""
+    def _safe_track_geometry(self, strack):
+        # 1. Tentativo con .xyxy se disponibile e valido
         xyxy = getattr(strack, "xyxy", None)
-        if xyxy is not None:
+        if xyxy is not None and len(xyxy) >= 4:
             x1, y1, x2, y2 = [float(v) for v in xyxy[:4]]
-            center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-            feet = (center[0], y2)
-            return center, feet, (x1, y1, x2, y2)
+            if x2 > x1 and y2 > y1:
+                center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+                feet = (center[0], y2)
+                return center, feet, (x1, y1, x2, y2)
 
+        # 2. Tentativo con la proprietà .tlwh (tipica di BoT-SORT / DeepOCSORT)
+        if hasattr(strack, "tlwh"):
+            tlwh = strack.tlwh
+            if tlwh is not None and len(tlwh) >= 4:
+                x, y, w, h = [float(v) for v in tlwh[:4]]
+                if w > 0 and h > 0:
+                    x1, y1, x2, y2 = x, y, x + w, y + h
+                    center = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+                    feet = (center[0], y2)
+                    return center, feet, (x1, y1, x2, y2)
+
+        # 3. Fallback estremo sul vettore mean del Kalman (formato cx, cy, w, h o simili)
         mean = getattr(strack, "mean", None)
         if mean is not None and len(mean) >= 4:
             cx, cy, w, h = [float(v) for v in mean[:4]]
             x1, y1 = cx - w / 2.0, cy - h / 2.0
             x2, y2 = cx + w / 2.0, cy + h / 2.0
-            return (cx, cy), (cx, y2), (x1, y1, x2, y2)
+            if w > 0 and h > 0:
+                return (cx, cy), (cx, y2), (x1, y1, x2, y2)
 
         raise ValueError(
-            f"Track {getattr(strack, 'track_id', '?')} has no usable Kalman geometry"
+            f"Track {getattr(strack, 'track_id', '?')} has no usable geometry format"
         )
 
     def get_track_predictions(
@@ -171,7 +209,6 @@ class PersonTrackerOnly:
         point: str = "center",
         include_lost: bool = False,
     ) -> Dict[int, Tuple[float, float]]:
-        """Recupera le predizioni spaziali del filtro di Kalman per gli ID forniti."""
         predictions = {}
         allowed_ids_set = set(allowed_ids)
 
@@ -192,7 +229,6 @@ class PersonTrackerOnly:
     def get_track_native_states(
         self, allowed_ids: List[int] = None, include_lost: bool = True
     ) -> Dict[int, dict]:
-        """Snapshot sicuro dello stato nativo del tracker."""
         allowed_ids_set = (
             set(allowed_ids) if allowed_ids is not None else None
         )
@@ -240,7 +276,6 @@ class PersonTrackerOnly:
         detections: List["BoundingBoxDetection"],
         feats: np.ndarray,
     ) -> Dict[int, np.ndarray]:
-        """Risolve il mapping interno del tracker e recupera gli embedding di questo frame per gli ID forniti."""
         current_osnet_embs = {}
 
         if feats is None or len(feats) == 0 or not hasattr(self.tracker, "tracked_stracks"):
@@ -261,8 +296,6 @@ class PersonTrackerOnly:
                     current_osnet_embs[strack.track_id] = strack.curr_feat
                     continue
 
-                best_iou = 0.0
-                best_idx = None
                 s_tlbr = (
                     strack.xyxy
                     if hasattr(strack, "xyxy")
@@ -270,6 +303,7 @@ class PersonTrackerOnly:
                 )
                 if s_tlbr is None:
                     continue
+                
                 for idx_det, det in enumerate(detections):
                     xA = max(s_tlbr[0], det.x1)
                     yA = max(s_tlbr[1], det.y1)
@@ -277,16 +311,7 @@ class PersonTrackerOnly:
                     yB = min(s_tlbr[3], det.y2)
                     inter = max(0, xB - xA) * max(0, yB - yA)
                     if inter > 0:
-                        area_s = (s_tlbr[2] - s_tlbr[0]) * (
-                            s_tlbr[3] - s_tlbr[1]
-                        )
-                        area_d = (det.x2 - det.x1) * (det.y2 - det.y1)
-                        iou = inter / float(area_s + area_d - inter)
-                        if iou > best_iou:
-                            best_iou = iou
-                            best_idx = idx_det
-
-                if best_idx is not None and best_iou > 0.6:
-                    current_osnet_embs[strack.track_id] = feats[best_idx]
+                        current_osnet_embs[strack.track_id] = feats[idx_det]
+                        break
 
         return current_osnet_embs

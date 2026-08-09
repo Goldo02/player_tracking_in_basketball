@@ -146,9 +146,15 @@ class FrameDrawer:
     ) -> None:
         """Disegna tutte le annotazioni del ball tracking: detections, trail e stato del tracker."""
         
-        # 1. Se viene passato un dizionario di trails pre-calcolato (es. in post-processing offline), usalo direttamente
+        # 1. Se viene passato un dizionario o una lista di trails pre-calcolato (es. in post-processing offline), usalo direttamente
         if trails is not None:
-            self.draw_tracking_trail(trails, color=(0, 255, 255), thickness=2)
+            # Se trails è una lista piatta, la incaselliamo temporaneamente in un dizionario per draw_tracking_trail
+            trails_to_draw = {0: trails} if isinstance(trails, list) else trails
+            
+            # Se trail_max_points è specificato lo usiamo, altrimenti usiamo il default a 20
+            limit = trail_max_points if trail_max_points is not None else 20
+            self.draw_tracking_trail(trails_to_draw, color=(0, 255, 255), thickness=2, max_points=limit)
+            
         elif trajectory_manager is not None:
             # 2. Altrimenti, logica standard basata sul trajectory_manager attivo
             filtered = [d for d in detections if d.confidence >= min_detection_score]
@@ -177,7 +183,9 @@ class FrameDrawer:
                     confidence=1.0, class_id=0, track_id=0
                 ))
             computed_trails = trajectory_manager.update(active_tracks, frame_idx)
-            self.draw_tracking_trail(computed_trails, color=(0, 255, 255), thickness=2)
+            
+            limit = trail_max_points if trail_max_points is not None else 20
+            self.draw_tracking_trail(computed_trails, color=(0, 255, 255), thickness=2, max_points=limit)
 
         # Overlay stato tracker (se presente)
         if tracked_ball is None:

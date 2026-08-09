@@ -236,7 +236,7 @@ if __name__ == "__main__":
     CLIP_NAME = "out4" 
     OUT_FILE_PATH = os.path.join(OUTPUT_ROOT, f"eval_data_{TRACK_NAME}", CLIP_NAME, "gt", "gt.txt")
     video_path = os.path.abspath(os.path.join(DATASET_ROOT, TRACK_NAME, f"{CLIP_NAME}.mp4"))
-    tmp_output_dir = os.path.abspath(os.path.join(_SCRIPT_DIR, "../../tmp_output"))
+    tmp_output_dir = os.path.abspath(os.path.join(_SCRIPT_DIR, "./tmp_output"))
     output_image_path = os.path.join(tmp_output_dir, f"{TRACK_NAME}_{CLIP_NAME}_trajectory.jpg")
 
     draw_trajectory_on_last_frame(video_path, OUT_FILE_PATH, output_image_path)

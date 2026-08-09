@@ -1,27 +1,28 @@
 # Configurazione per Deep OC-SORT
+# Configurazione ottimizzata per Deep OC-SORT (con Re-ID custom esterno)
 tracker_type: deepocsort
-track_high_thresh: 0.45
-track_low_thresh: 0.1
-new_track_thresh: 0.55
-track_buffer: 45
-match_thresh: 0.45
-fuse_score: True     # Fonde le confidenze di rilevamento e associazione per ID più stabili
+track_high_thresh: 0.5     # Leggermente alzata per evitare falsi positivi iniziali
+track_low_thresh: 0.1      # Mantiene la tolleranza per le occlusioni parziali
+new_track_thresh: 0.6      # Evita la creazione di ID spuri su riflessi o bordocampo
+track_buffer: 60           # ~2.5 secondi a 25fps per preservare i giocatori coperti
+match_thresh: 0.8          # Alza la tolleranza di associazione geometrica iniziale
+fuse_score: True           # Fonde confidenza e associazione per maggiore stabilità
 
 # Parametri specifici di OC-SORT / Deep OC-SORT
-iou_thresh: 0.3            # Soglia IoU per il matching iniziale (tipico per OC-SORT)
-mot20: False               # Imposta a True se stai usando dataset complessi come MOT20
-asso_func: "iou"           # Funzione di associazione standard per OC-SORT
-with_reid: True            # Attiva le feature Re-ID (Deep)
+iou_thresh: 0.3            # Soglia IoU standard per il matching iniziale
+mot20: False               # False (imposta a True solo se usi dataset affollati tipo MOT20)
+asso_func: "iou"           # Funzione di associazione standard
+with_reid: True            # Attiva l'uso delle feature di apparenza
 
-# Filtro di Kalman e parametri di moto
-delta_t: 3                 # Intervallo di tempo per la stima del moto (standard per OC-SORT)
-inertia: 0.2               # Inerzia del movimento (aiuta in caso di incrocio giocatori)
+# Filtro di Kalman e parametri di moto (Ottimizzati per movimenti fluidi ma repentini)
+delta_t: 3                 # Finestra temporale per la stima del moto
+inertia: 0.3               # Leggermente aumentata per dare coerenza alla traiettoria negli incroci
 
 # Global Motion Compensation (GMC)
-gmc_method: None           # Disattiva se la telecamera è fissa
+gmc_method: None           # Lascia None se la telecamera è fissa (usa 'sparseOptFlow' se si muove)
 
 # Parametri Deep (Re-ID)
-proximity_thresh: 0.55
-appearance_thresh: 0.85
-gating_thresh: 0.35
+proximity_thresh: 0.5      # Soglia di vicinanza spaziale prima di valutare l'aspetto
+appearance_thresh: 0.75    
+gating_thresh: 0.5         # Ampiezza del cancello di associazione visiva
 model: "../../models/yolo26n-reid.onnx" 

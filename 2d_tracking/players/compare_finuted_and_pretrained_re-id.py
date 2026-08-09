@@ -74,7 +74,7 @@ def process_track(track_dir: str, output_base: str, pretrained_onnx: str, finetu
 	crops_dir = os.path.join(out_dir, "crops")
 	ensure_dir(crops_dir)
 
-	detector = YoloDetector("./models/yolo_persons_detector.pt")
+	detector = YoloDetector("../../models/yolo_persons_detector.pt")
 
 	# prepare ONNX session if available
 	onnx_session = None
@@ -364,10 +364,10 @@ def create_rank_list_plot(embeddings_path: str, metadata_path: str, out_png: str
 
 def main():
 	# Hardcoded configuration (remove CLI args as requested)
-	TRACK_DIR = "./dataset/tracking_02"
+	TRACK_DIR = "../../dataset/tracking_02"
 	OUTPUT = "./tmp_output"
-	PRETRAINED = "./models/yolo26n-reid.onnx"
-	FINETUNED = "./models/osnet_finetuned.pth.tar"
+	PRETRAINED = "../../models/yolo26n-reid.onnx"
+	FINETUNED = "../../models/osnet_finetuned.pth.tar"
 	# Use GPU if available, otherwise CPU
 	DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 

@@ -5,7 +5,7 @@ import os
 import re
 
 class HomographyMap:
-    def __init__(self, output_dir="../../tmp_output", camera_data_dir="../../camera_data"):
+    def __init__(self, output_dir="./tmp_output", camera_data_dir="../../camera_data"):
         self.output_dir = output_dir
         self.camera_data_dir = camera_data_dir
         os.makedirs(self.output_dir, exist_ok=True)
