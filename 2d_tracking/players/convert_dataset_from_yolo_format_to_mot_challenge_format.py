@@ -95,8 +95,8 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
     print(f"Totale Bounding Box Palle escluse:  {total_balls_ignored}")
 
 if __name__ == "__main__":
-    LABELS_FOLDER = "./dataset/tracking_04/labels"
-    OUTPUT_EVAL_DATA = "./eval_data"
+    LABELS_FOLDER = "../../dataset/tracking_04/labels"
+    OUTPUT_EVAL_DATA = "./person_evaluation_data"
     
     VIDEO_WIDTH = 3840  
     VIDEO_HEIGHT = 2160

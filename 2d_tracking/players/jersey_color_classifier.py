@@ -418,7 +418,7 @@ if __name__ == "__main__":
             drawn_frame = frame_drawer.get_frame()
             buffer.add_frame(drawn_frame)
             pbar.update(1)
-            # if idx >= 10:
+            # if idx >= 250:
             #     break
     processor.close()
     buffer.save()
