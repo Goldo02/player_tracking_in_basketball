@@ -7,11 +7,14 @@ from tqdm import tqdm
 import numpy as np
 import matplotlib.pyplot as plt
 from sklearn.manifold import TSNE
+import sys
 
 try:
 	import onnxruntime as ort
 except Exception:
 	ort = None
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from detection import YoloDetector, RoiFilter
 from video_utils import VideoProcessor

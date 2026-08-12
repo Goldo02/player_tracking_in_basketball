@@ -1,6 +1,7 @@
 import os
 import re
 import glob
+import argparse
 
 def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_width: int = 3840, img_height: int = 2160):
     """
@@ -54,17 +55,13 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
                     if not parts:
                         continue
                     
-                    # Il primo elemento è la classe!
                     class_id = int(parts[0])
                     
                     if class_id == 0:  # Classe 0 = Palla
                         video_balls += 1
                         continue       # Salta la riga
                     
-                    # Se arriviamo qui, class_id >= 1 (Giocatori/Arbitri)
                     video_players += 1
-                    
-                    # Usiamo momentaneamente il class_id come track_id per non rompere il formato MOT
                     track_id = class_id 
                     
                     x_center = float(parts[1])
@@ -72,7 +69,6 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
                     w_norm = float(parts[3])
                     h_norm = float(parts[4])
                     
-                    # Conversione in Pixel Assoluti (Top-Left)
                     w = w_norm * img_width
                     h = h_norm * img_height
                     x_top_left = (x_center * img_width) - (w / 2)
@@ -90,20 +86,61 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
         total_players_saved += video_players
         total_balls_ignored += video_balls
 
-    print(f"\n=== CONVERSIONE COMPLETATA ===")
+    print(f"\n=== CONVERSIONE COMPLETATA PER QUESTA CARTELLA ===")
     print(f"Totale Bounding Box Giocatori (GT): {total_players_saved}")
     print(f"Totale Bounding Box Palle escluse:  {total_balls_ignored}")
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Convert YOLO bounding boxes to MOT Ground Truth format.")
+    parser.add_argument(
+        "--tracking", 
+        type=str, 
+        default=None, 
+        help="Specify a single tracking folder name to process (e.g., tracking_02). If omitted, processes all tracking folders."
+    )
+    return parser.parse_args()
+
 if __name__ == "__main__":
-    LABELS_FOLDER = "../../dataset/tracking_04/labels"
-    OUTPUT_EVAL_DATA = "./person_evaluation_data"
+    args = parse_args()
+    
+    DATASET_ROOT = "../../dataset"
+    BASE_OUTPUT_DIR = "./person_evaluation_data"
     
     VIDEO_WIDTH = 3840  
     VIDEO_HEIGHT = 2160
     
-    create_mot_gt_from_yolo_no_ball(
-        labels_dir=LABELS_FOLDER,
-        output_base_dir=OUTPUT_EVAL_DATA,
-        img_width=VIDEO_WIDTH,
-        img_height=VIDEO_HEIGHT
-    )
+    if args.tracking:
+        # Elabora solo la cartella specificata tramite argomento
+        target_path = os.path.join(DATASET_ROOT, args.tracking)
+        if not os.path.isdir(target_path) or not os.path.isdir(os.path.join(target_path, "labels")):
+            raise ValueError(f"La cartella di tracking specificata '{args.tracking}' non esiste o non contiene una sottocartella 'labels'.")
+        tracking_dirs = [target_path]
+    else:
+        # Cerca tutte le cartelle che contengono una sottocartella 'labels' dentro ../../dataset/
+        tracking_pattern = os.path.join(DATASET_ROOT, "tracking_*")
+        tracking_dirs = [d for d in glob.glob(tracking_pattern) if os.path.isdir(os.path.join(d, "labels"))]
+    
+    if not tracking_dirs:
+        print(f"Nessuna cartella di tracking valida trovata.")
+    else:
+        print(f"Trovate {len(tracking_dirs)} cartelle di tracking da elaborare.")
+        
+        for tracking_path in tracking_dirs:
+            tracking_name = os.path.basename(tracking_path)
+            labels_folder = os.path.join(tracking_path, "labels")
+            output_eval_data = os.path.join(BASE_OUTPUT_DIR, f"eval_data_{tracking_name}")
+            
+            print(f"\n--------------------------------------------------")
+            print(f"Avvio elaborazione per: {tracking_name}")
+            print(f"Cartella label: {labels_folder}")
+            print(f"Cartella output: {output_eval_data}")
+            print(f"--------------------------------------------------")
+            
+            create_mot_gt_from_yolo_no_ball(
+                labels_dir=labels_folder,
+                output_base_dir=output_eval_data,
+                img_width=VIDEO_WIDTH,
+                img_height=VIDEO_HEIGHT
+            )
+            
+        print(f"\n=== ELABORAZIONE COMPLETATA CON SUCCESSO ===")

@@ -232,8 +232,8 @@ if __name__ == "__main__":
     process_dataset(DATASET_ROOT, OUTPUT_ROOT)
 
     # Esempio di utilizzo opzionale per disegnare la traiettoria su una clip specifica
-    TRACK_NAME = "tracking_02"
-    CLIP_NAME = "out4" 
+    TRACK_NAME = "tracking_06"
+    CLIP_NAME = "out13" 
     OUT_FILE_PATH = os.path.join(OUTPUT_ROOT, f"eval_data_{TRACK_NAME}", CLIP_NAME, "gt", "gt.txt")
     video_path = os.path.abspath(os.path.join(DATASET_ROOT, TRACK_NAME, f"{CLIP_NAME}.mp4"))
     tmp_output_dir = os.path.abspath(os.path.join(_SCRIPT_DIR, "./tmp_output"))
