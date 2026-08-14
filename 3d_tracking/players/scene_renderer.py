@@ -1,8 +1,9 @@
 import os
+import webbrowser
+
 import numpy as np
 import plotly.graph_objects as go
 import plotly.offline as pyo
-import webbrowser
 
 class SceneRenderer:
     def __init__(self, visualizer):
@@ -37,11 +38,7 @@ class SceneRenderer:
     def render_players_scene(self, frame_player_boxes, output_html="players_3d_tracking.html", frame_duration_ms=40, no_display=False):
         court_traces = self.visualizer.create_basketball_court_traces()
         
-        # Mesh del pavimento del campo
-        mesh_trace = go.Mesh3d(
-            x=[-14, 14, 14, -14], y=[-7.5, -7.5, 7.5, 7.5], z=[0, 0, 0, 0],
-            color="rgb(210, 150, 90)", opacity=0.85, showlegend=False,
-        )
+        mesh_trace = self.visualizer.court_floor_mesh()
 
         colors = [
             "#4dd0e1", "#ffb74d", "#81c784", "#f06292",
@@ -114,14 +111,7 @@ class SceneRenderer:
 
         fig.update_layout(
             title="Player 3D tracking - Frame: Iniziale",
-            scene=dict(
-                xaxis_title="Asse X (m)", yaxis_title="Asse Y (m)", zaxis_title="Altezza Z (m)",
-                aspectmode="manual", aspectratio=dict(x=1.6, y=1.0, z=0.4),
-                xaxis=dict(range=[-20, 20], backgroundcolor="rgb(30, 30, 30)", gridcolor="gray"),
-                yaxis=dict(range=[-12, 12], backgroundcolor="rgb(30, 30, 30)", gridcolor="gray"),
-                zaxis=dict(range=[0, 8], backgroundcolor="rgb(20, 25, 35)", gridcolor="gray"),
-                camera=dict(eye=dict(x=1.2, y=-1.8, z=0.8)),
-            ),
+            scene=self.visualizer.default_scene(x_range=[-20, 20], y_range=[-12, 12], z_range=[0, 8]),
             width=1800, height=1000, paper_bgcolor="rgb(15, 15, 15)", font=dict(color="white"),
             updatemenus=[
                 dict(

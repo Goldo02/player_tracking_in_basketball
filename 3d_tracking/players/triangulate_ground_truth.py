@@ -1,72 +1,20 @@
 import os
 import glob
 import sys
-import json
-from pathlib import Path 
-import cv2
+import argparse
+from pathlib import Path
+
 import numpy as np
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parents[1]
 os.chdir(SCRIPT_DIR)
+sys.path.insert(0, str(PROJECT_ROOT / "3d_tracking"))
 
 WIDTH = 3840
 HEIGHT = 2160
 
-class GeometryProcessor:
-    def __init__(self):
-        self.calib_cache = {}
-        self.width = WIDTH
-        self.height = HEIGHT
-
-    def get_calib_path(self, cam_id):
-        path = os.path.join("../../camera_data", f"cam_{cam_id}", "calib", "camera_calib_real.json")
-        if not os.path.exists(path):
-            path = os.path.join("../../camera_data", f"cam_{cam_id}", "calib", "camera_calib.json")
-        return path
-
-    def load_camera_projection(self, cam_id):
-        if cam_id in self.calib_cache:
-            return self.calib_cache[cam_id]
-        path = self.get_calib_path(cam_id)
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"File di calibrazione non trovato per cam_{cam_id}: {path}")
-        with open(path, "r") as f:
-            calib = json.load(f)
-        mtx = np.array(calib["mtx"], dtype=np.float32)
-        dist = np.array(calib["dist"], dtype=np.float32)
-        rvec = np.array(calib["rvecs"], dtype=np.float32)
-        tvec = np.array(calib["tvecs"], dtype=np.float32)
-        R, _ = cv2.Rodrigues(rvec)
-        RT = np.hstack((R, tvec))
-        P = mtx @ RT
-        self.calib_cache[cam_id] = (mtx, dist, P)
-        return mtx, dist, P
-
-    def triangulate_direct(self, camera_a_name: str, camera_b_name: str, point_a_px, point_b_px, cache_ref=None):
-        cam_a = int(camera_a_name.replace("out", ""))
-        cam_b = int(camera_b_name.replace("out", ""))
-
-        mtx_a, dist_a, P_a = self.load_camera_projection(cam_a)
-        mtx_b, dist_b, P_b = self.load_camera_projection(cam_b)
-
-        pts_src_arr = np.array([[[float(point_a_px[0]), float(point_a_px[1])]]], dtype=np.float32)
-        pts_tgt_arr = np.array([[[float(point_b_px[0]), float(point_b_px[1])]]], dtype=np.float32)
-
-        pt_src_undist = cv2.undistortPoints(pts_src_arr, mtx_a, dist_a, P=mtx_a)
-        pt_tgt_undist = cv2.undistortPoints(pts_tgt_arr, mtx_b, dist_b, P=mtx_b)
-
-        point_4d_hom = cv2.triangulatePoints(P_a, P_b, pt_src_undist, pt_tgt_undist)
-
-        if point_4d_hom[3] != 0:
-            X = float(point_4d_hom[0][0] / point_4d_hom[3][0]) / 1000.0
-            Y = float(point_4d_hom[1][0] / point_4d_hom[3][0]) / 1000.0
-            Z = float(point_4d_hom[2][0] / point_4d_hom[3][0]) / 1000.0
-            
-            if -30.0 <= X <= 30.0 and -20.0 <= Y <= 20.0 and -5.0 <= Z <= 10.0:
-                return np.asarray([X, Y, Z], dtype=np.float32)
-
-        return None
+from core.geometry import GeometryProcessor
 
 def yolo_to_pixel_and_feet(line, img_width=WIDTH, img_height=HEIGHT):
     parts = line.strip().split()
@@ -108,9 +56,14 @@ def parse_frame_number(filename):
         return int(numbers[-1])
     return 0
 
-def process_dataset():
-    dataset_root = PROJECT_ROOT.parent / "dataset"
-    if not dataset_root.exists():
+def process_dataset(dataset_root: str | Path | None = None):
+    should_fallback = dataset_root is None
+    if dataset_root is None:
+        dataset_root = PROJECT_ROOT.parent / "dataset"
+    else:
+        dataset_root = Path(dataset_root)
+
+    if should_fallback and not dataset_root.exists():
         dataset_root = PROJECT_ROOT / "dataset"
         
     print(f"🔎 Cerco la cartella dataset in: {dataset_root.resolve()}")
@@ -249,5 +202,12 @@ def process_dataset():
                     f.write(f"{r[0]},{r[1]},{r[2]:.2f},{r[3]:.2f},{r[4]:.2f},{r[5]:.2f},{r[6]:.4f},{int(r[7])},{r[8]:.4f},{r[9]:.4f},{r[10]:.4f}\n")
             print(f"   ✅ Salvato con successo: {out_file_path}")
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Genera ground truth 3D giocatori triangolando le annotazioni YOLO multivista.")
+    parser.add_argument("--dataset-root", type=str, default=None, help="Percorso opzionale della cartella dataset.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    process_dataset()
+    args = parse_args()
+    process_dataset(args.dataset_root)

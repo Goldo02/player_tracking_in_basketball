@@ -13,14 +13,13 @@ sys.path.append(str(PROJECT_ROOT / "3d_tracking"))
 sys.path.append(str(PROJECT_ROOT / "2d_tracking"))
 sys.path.append(str(PROJECT_ROOT / "2d_tracking" / "players"))
 
-from visualizer import Visualizer
+from core.geometry import GeometryProcessor
+from core.visualizer import Visualizer
 from utils import BoundingBoxDetection
 
-# Importazione delle classi refactorizzate e dell'exporter sicuro
-from player_slot import PlayerSlotManager
-from geometry_transform import GeometryProcessor
-from scene_renderer import SceneRenderer
-from evaluation_utils import MOTChallengeResultExporter
+from players.evaluation_utils import MOTChallengeResultExporter
+from players.player_slot import PlayerSlotManager
+from players.scene_renderer import SceneRenderer
 
 FPS = 25
 FRAME_DURATION_MS = int(1000 / FPS)
@@ -98,7 +97,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
                     }
             frame_players[camera_name] = view_players
 
-        current_boxes = slot_manager.assign_frame(frame_players, geometry_processor.calib_cache, frame_idx=frame_idx, geometry_transform=geometry_processor)
+        current_boxes = slot_manager.assign_frame(frame_players, frame_idx=frame_idx, geometry_processor=geometry_processor)
         frame_player_boxes[frame_idx] = current_boxes
 
         exporter.add_tracks(frame_idx, current_boxes)

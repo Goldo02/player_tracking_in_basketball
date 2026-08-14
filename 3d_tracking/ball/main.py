@@ -1,22 +1,19 @@
 import os
-import json
 import glob
 import argparse
-import numpy as np
-import pandas as pd
-import cv2
-import plotly.graph_objects as go
-import plotly.offline as pyo
-from scipy.signal import savgol_filter
 import sys
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../players')))
+import numpy as np
+import pandas as pd
+from scipy.signal import savgol_filter
 
-from geometry_transform import GeometryProcessor
-from visualizer import Visualizer
-from filters import EpipolarGeometryFilter, FieldFilter
-from trajectory_evaluator import TrajectoryEvaluator
+TRACKING_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if TRACKING_ROOT not in sys.path:
+    sys.path.insert(0, TRACKING_ROOT)
+
+from ball.geometry import BallGeometryProcessor
+from ball.trajectory_evaluator import TrajectoryEvaluator
+from core.visualizer import Visualizer
 
 def main():
     parser = argparse.ArgumentParser(description="Valutazione traiettorie 3D della palla.")
@@ -31,10 +28,8 @@ def main():
 
     print(f"--> Esecuzione in corso per: {tracking_folder_name}")
 
-    # Utilizzo della nuova classe GeometryProcessor con cache integrata
-    geom = GeometryProcessor()
+    geom = BallGeometryProcessor()
     
-    # Caricamento delle proiezioni tramite il nuovo metodo
     mtx2, dist2, P2 = geom.load_camera_projection(2)
     mtx4, dist4, P4 = geom.load_camera_projection(4)
     mtx13, dist13, P13 = geom.load_camera_projection(13)
@@ -56,7 +51,7 @@ def main():
     gt_data_tuple = None
     df_traj_gt_savgol = None
 
-    output_dir = "./tmp_output"
+    output_dir = "./output"
     os.makedirs(output_dir, exist_ok=True)
 
     if files_gt_2 and files_gt_4 and files_gt_13:
@@ -73,28 +68,24 @@ def main():
                     df_g[col] = pd.to_numeric(df_g[col], errors='coerce')
             df_g['source'] = df_g['source'].astype(str).str.strip()
 
-        debug_gt_full_merge = pd.merge(df_gt13, df_gt4, on="frame_idx", how="outer", suffixes=('_cam13', '_cam4'))
-        debug_gt_full_merge = pd.merge(debug_gt_full_merge, df_gt2, on="frame_idx", how="outer", suffixes=('', '_cam2'))
+        merged_gt = pd.merge(df_gt13, df_gt4, on="frame_idx", how="outer", suffixes=('_cam13', '_cam4'))
+        merged_gt = pd.merge(merged_gt, df_gt2, on="frame_idx", how="outer", suffixes=('', '_cam2'))
         
         rename_map = {}
         for col in ['x', 'y', 'w', 'h', 'conf', 'source']:
-            if col in debug_gt_full_merge.columns and not col.endswith('_cam13') and not col.endswith('_cam4') and not col.endswith('_cam2'):
+            if col in merged_gt.columns and not col.endswith('_cam13') and not col.endswith('_cam4') and not col.endswith('_cam2'):
                 rename_map[col] = f"{col}_cam2"
-        debug_gt_full_merge.rename(columns=rename_map, inplace=True)
-
-        debug_gt_path = os.path.join(output_dir, "debug_merged_gt.csv")
-        debug_gt_full_merge.to_csv(debug_gt_path, index=False)
-        print(f"Salvato file di debug GT completo in: {debug_gt_path}")
+        merged_gt.rename(columns=rename_map, inplace=True)
 
         frames_gt, points_gt_raw, sources_gt = [], [], []
         allowed_gt_sources = ['gt']
-        dict_gt_full = debug_gt_full_merge.set_index('frame_idx').to_dict('index')
+        dict_gt_full = merged_gt.set_index('frame_idx').to_dict('index')
         
         print("\n" + "-"*50)
         print(">>> ANALISI DEBUG DETTAGLIATA: GROUND TRUTH (GT) <<<")
         print("-"*50)
         
-        all_frames_gt = sorted(debug_gt_full_merge['frame_idx'].dropna().unique())
+        all_frames_gt = sorted(merged_gt['frame_idx'].dropna().unique())
         
         for frame_idx_float in all_frames_gt:
             if pd.isna(frame_idx_float):
@@ -163,7 +154,6 @@ def main():
             gt_data_tuple = (s_x_gt, s_y_gt, s_z_gt, df_traj_gt, sources_gt)
             df_traj_gt_savgol = pd.DataFrame({'frame_idx': df_traj_gt.index, 'X': s_x_gt, 'Y': s_y_gt, 'Z': s_z_gt})
 
-    # --- ESTRAZIONE PREDICTIONS ---
     files_pred_2 = glob.glob(os.path.join(dir_pred_cam2, "*.txt"))
     files_pred_4 = glob.glob(os.path.join(dir_pred_cam4, "*.txt"))
     files_pred_13 = glob.glob(os.path.join(dir_pred_cam13, "*.txt"))
@@ -186,28 +176,24 @@ def main():
                 df_p.rename(columns={'x_center': 'x', 'y_center': 'y'}, inplace=True)
             df_p['source'] = df_p['source'].astype(str).str.strip()
 
-        debug_pred_full_merge = pd.merge(df_pred13, df_pred2, on="frame_idx", how="outer", suffixes=('_cam13', '_cam2'))
-        debug_pred_full_merge = pd.merge(debug_pred_full_merge, df_pred4, on="frame_idx", how="outer", suffixes=('', '_cam4'))
+        merged_pred = pd.merge(df_pred13, df_pred2, on="frame_idx", how="outer", suffixes=('_cam13', '_cam2'))
+        merged_pred = pd.merge(merged_pred, df_pred4, on="frame_idx", how="outer", suffixes=('', '_cam4'))
         
         rename_map_p = {}
         for col in ['x', 'y', 'w', 'h', 'conf', 'source']:
-            if col in debug_pred_full_merge.columns and not col.endswith('_cam13') and not col.endswith('_cam2') and not col.endswith('_cam4'):
+            if col in merged_pred.columns and not col.endswith('_cam13') and not col.endswith('_cam2') and not col.endswith('_cam4'):
                 rename_map_p[col] = f"{col}_cam4"
-        debug_pred_full_merge.rename(columns=rename_map_p, inplace=True)
-
-        debug_pred_path = os.path.join(output_dir, "debug_merged_pred.csv")
-        debug_pred_full_merge.to_csv(debug_pred_path, index=False)
-        print(f"Salvato file di debug Predictions completo in: {debug_pred_path}")
+        merged_pred.rename(columns=rename_map_p, inplace=True)
 
         frames_pred, points_pred_raw, sources_pred = [], [], []
         allowed_pred_sources = ['yolo_corrected', 'yolo_init']
-        dict_pred_full = debug_pred_full_merge.set_index('frame_idx').to_dict('index')
+        dict_pred_full = merged_pred.set_index('frame_idx').to_dict('index')
         
         print("\n" + "-"*50)
         print(">>> ANALISI DEBUG DETTAGLIATA: PREDICTIONS <<<")
         print("-"*50)
         
-        all_frames_pred = sorted(debug_pred_full_merge['frame_idx'].dropna().unique())
+        all_frames_pred = sorted(merged_pred['frame_idx'].dropna().unique())
         
         for frame_idx_float in all_frames_pred:
             if pd.isna(frame_idx_float):

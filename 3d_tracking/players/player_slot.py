@@ -106,7 +106,7 @@ class MultiViewHomographyFusion:
     def __init__(self, match_distance: float = 1.5): # Soglia metrica sul campo (es. 1.5 - 2 metri)
         self.match_distance = match_distance
 
-    def fuse_views(self, frame_players: dict, calib_cache: Any, geometry_transform: Any) -> List[Dict[str, Any]]:
+    def fuse_views(self, frame_players: dict, geometry_processor: Any) -> List[Dict[str, Any]]:
         all_detections = []
         
         for cam_name, cam_data in frame_players.items():
@@ -186,7 +186,7 @@ class MultiViewHomographyFusion:
             
             xyz = None
             # Triangolazione multi-vista basata sui piedi se ci sono almeno 2 telecamere
-            if geometry_transform and hasattr(geometry_transform, "triangulate_direct"):
+            if geometry_processor and hasattr(geometry_processor, "triangulate_direct"):
                 cam_list = list(sources_map.keys())
                 if len(cam_list) >= 2:
                     cam_a = "out13" if "out13" in cam_list else cam_list[0]
@@ -195,7 +195,7 @@ class MultiViewHomographyFusion:
                     p_a = next(s["feet_px"] for s in cluster["sources"] if s["camera"] == cam_a)
                     p_b = next(s["feet_px"] for s in cluster["sources"] if s["camera"] == cam_b)
                     
-                    xyz = geometry_transform.triangulate_direct(cam_a, cam_b, p_a, p_b, calib_cache)
+                    xyz = geometry_processor.triangulate_direct(cam_a, cam_b, p_a, p_b)
 
             # Fallback su omografia se c'è 1 sola vista o fallisce la triangolazione
             if xyz is None:
@@ -224,12 +224,12 @@ class PlayerSlotManager:
         self.slots = [PlayerSlot(slot_id=i) for i in range(num_slots)]
         self.fusion_engine = MultiViewHomographyFusion(match_distance=match_distance)
 
-    def assign_frame(self, frame_players, calib_cache, frame_idx=None, geometry_transform=None):
+    def assign_frame(self, frame_players, frame_idx=None, geometry_processor=None):
         is_debug = frame_idx is not None and frame_idx <= self.debug_frame_limit
         if is_debug:
             print(f"\n================ [DEBUG FRAME {frame_idx}] ================")
 
-        matches = self.fusion_engine.fuse_views(frame_players, calib_cache, geometry_transform)
+        matches = self.fusion_engine.fuse_views(frame_players, geometry_processor)
 
         for slot in self.slots:
             slot.assigned_this_frame = False

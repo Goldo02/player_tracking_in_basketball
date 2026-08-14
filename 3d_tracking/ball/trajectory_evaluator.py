@@ -1,14 +1,5 @@
-import os
-import json
-import glob
-import argparse
 import numpy as np
 import pandas as pd
-import cv2
-import plotly.graph_objects as go
-import plotly.offline as pyo
-from scipy.signal import savgol_filter
-import sys
 
 class TrajectoryEvaluator:
     """
