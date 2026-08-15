@@ -179,11 +179,12 @@ def process_dataset(dataset_root: str | Path | None = None):
                 frame_success += 1
                 total_triangulated_success += 1
 
+                z_val = float(triangulated_point[2]) if len(triangulated_point) >= 3 else 0.0
                 all_records.append([
                     frame_idx, obj_id,
-                    50.0 + (int(obj_id) * 70.0), 100.0, 60.0, 120.0,
+                    -1.0, -1.0, -1.0, -1.0,
                     1.0, 1,
-                    float(triangulated_point[0]), float(triangulated_point[1]), 0.0
+                    float(triangulated_point[0]), float(triangulated_point[1]), z_val
                 ])
 
             if is_first_frame_debug:

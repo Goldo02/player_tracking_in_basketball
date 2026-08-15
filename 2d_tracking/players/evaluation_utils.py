@@ -243,7 +243,8 @@ if __name__ == "__main__":
         "baseline_bytetrack",
         "baseline_botsort",
         "baseline_deepocsort",
-        "botsort_my_reid"
+        "botsort_my_reid",
+        "bytetrack_slot_dist"
     ]
 
     for tracker in trackers_to_evaluate:

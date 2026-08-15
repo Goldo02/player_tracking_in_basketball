@@ -221,7 +221,10 @@ Arguments:
 cd ./players
 ```
 
-2. **Convert dataset annotations to TrackEval format:**
+2. **Convert dataset annotations to TrackEval compatible format:**
+```
+python3 triangulate_ground_truth.py --tracking tracking_02
+```
 
 
 3. **Run the tracking:** this script is the one that cooridnate everythink and runs the tracking
@@ -239,5 +242,5 @@ Arguments:
 
 4. **Evaluate tracking performance:** this script evaluate the tracking predictions against triangulated ground truth built dataset.
 ```
-python3 evaluation_utils.py
+python3 evaluation_utils.py --tracking tracking_02
 ```
