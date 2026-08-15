@@ -1,6 +1,20 @@
+import argparse
+import glob
 import os
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
 
 import numpy as np
+import trackeval
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parents[1]
+if str(PROJECT_ROOT / "3d_tracking") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "3d_tracking"))
 
 class MOTChallengeResultExporter:
     def __init__(self):
@@ -83,3 +97,190 @@ class MOTChallengeResultExporter:
                 f.write(f"{int(r[0])},{int(r[1])},{r[2]:.2f},{r[3]:.2f},{r[4]:.2f},{r[5]:.2f},{r[6]:.4f},{class_id},{r[7]:.4f},{r[8]:.4f},{r[9]:.4f}\n")
         
         print(f"✅ [Export] Salvato file out.txt con classe esplicita in: {output_txt_path} ({len(self.records_sampled)} righe totali)")
+
+
+class MOTChallengeTrackerEvaluator:
+    def __init__(
+        self,
+        tracking_name: str = "tracking_02",
+        tracker_name: str = "baseline_bytetrack",
+        geometry_processor=None,
+    ):
+        self.tracking_name = self._normalize_tracking_name(tracking_name)
+        self.tracker_name = tracker_name
+        self.geometry_processor = geometry_processor
+        self.eval_3d_dir = self._resolve_eval_dir("3d_tracking")
+        self.clip_dir = str(self.eval_3d_dir)
+        self.predictions_dir = str(self.eval_3d_dir / "predictions" / tracker_name / "data")
+        self.gt_dir = str(self.eval_3d_dir / "gt")
+        self.predictions_3d_dir = self.predictions_dir
+        self.gt_3d_dir = self.gt_dir
+
+    @staticmethod
+    def _normalize_tracking_name(tracking_name: str) -> str:
+        return tracking_name if tracking_name.startswith("eval_data_") else f"eval_data_{tracking_name}"
+
+    def _resolve_eval_dir(self, pipeline_dir: str) -> Path:
+        eval_dir = PROJECT_ROOT / pipeline_dir / "players" / "person_evaluation_data" / self.tracking_name
+        if not eval_dir.exists():
+            raise FileNotFoundError(f"Cartella evaluation non trovata: {eval_dir}")
+        return eval_dir
+
+    def _get_status(self):
+        # Controlla se esiste il file cumulativo out.txt o singoli file
+        pred_out = os.path.join(self.predictions_dir, "out.txt")
+        gt_out = os.path.join(self.gt_dir, "out.txt")
+        
+        if os.path.exists(gt_out) and os.path.exists(pred_out):
+            # Se esiste out.txt, consideriamo 'out' come l'unica sequenza/vista attiva
+            return ["out"], []
+            
+        # Fallback alla ricerca classica per file multipli
+        gt_files = glob.glob(os.path.join(self.gt_dir, "*.txt"))
+        all_seqs = [Path(p).stem for p in gt_files if Path(p).name != "out.txt"]
+        
+        valid = [s for s in all_seqs if os.path.exists(os.path.join(self.predictions_dir, f"{s}.txt"))]
+        invalid = [s for s in all_seqs if not os.path.exists(os.path.join(self.predictions_dir, f"{s}.txt"))]
+        return valid, invalid
+
+    def evaluate(self):
+        valid, invalid = self._get_status()
+
+        print(f"\n--- STATUS ELABORAZIONE ({self.tracking_name} | Pipeline: {self.tracker_name}) ---")
+        print(f"📁 3D Evaluation Dir: {self.eval_3d_dir}")
+        for s in valid:
+            print(f"✅ Inclusa (Vista): {s}")
+        for s in invalid:
+            print(f"❌ Esclusa (mancante): {s}")
+
+        if not valid:
+            print("❌ Nessuna sequenza valida da valutare.")
+            return
+
+        # --- FIX COMPATIBILITÀ TRACKEVAL PER STRUTTURA PIATTA (out.txt) ---
+        for seq in valid:
+            seq_folder = os.path.join(self.gt_dir, seq)
+            os.makedirs(seq_folder, exist_ok=True)
+            sub_gt_dir = os.path.join(seq_folder, "gt")
+            os.makedirs(sub_gt_dir, exist_ok=True)
+            
+            src_txt = os.path.join(self.gt_dir, f"{seq}.txt")
+            dst_txt = os.path.join(sub_gt_dir, "gt.txt")
+            if os.path.exists(src_txt):
+                import shutil
+                shutil.copy(src_txt, dst_txt)
+
+            # Calcola o stima il numero di frame leggendo il file di ground truth
+            max_frame = 0
+            if os.path.exists(dst_txt):
+                with open(dst_txt, "r", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.strip().split(",")
+                        if parts and parts[0].strip().replace('.', '', 1).isdigit():
+                            max_frame = max(max_frame, int(float(parts[0])))
+
+            # Crea il file seqinfo.ini obbligatorio per TrackEval
+            ini_path = os.path.join(seq_folder, "seqinfo.ini")
+            with open(ini_path, "w", encoding="utf-8") as ini:
+                ini.write(f"[Sequence]\nname={seq}\nimDir=\nframeRate=30\nseqLength={max(max_frame, 1)}\nimWidth=1920\nimHeight=1080\nimExt=.jpg\n")
+
+        dataset_config = {
+            'GT_FOLDER': self.gt_dir,
+            'TRACKERS_FOLDER': str(self.eval_3d_dir / "predictions"),
+            'TRACKERS_TO_EVAL': [self.tracker_name],
+            'CLASSES_TO_EVAL': ['pedestrian'],
+            'BENCHMARK': 'MOTChallenge',
+            'SPLIT_TO_EVAL': 'train',
+            'SEQ_INFO': {seq: None for seq in valid},
+            'SKIP_SPLIT_FOL': True,
+            'PRINT_CONFIG': False,
+        }
+
+        dataset = trackeval.datasets.MotChallenge2DBox(dataset_config)
+        metrics = [trackeval.metrics.HOTA(), trackeval.metrics.CLEAR(), trackeval.metrics.Identity()]
+
+        print(f"\n--- AVVIO EVALUATOR PER: {self.tracker_name} ---")
+        evaluator = trackeval.Evaluator({'DISPLAY_LESS_PROGRESS': True, 'PRINT_RESULTS': False, 'PLOT_CURVES': False})
+        results, messages = evaluator.evaluate([dataset], metrics)
+
+        print(f"\n==============================================")
+        print(f" REPORT RISULTATI PER PIPELINE: {self.tracker_name}")
+        print(f"==============================================")
+
+        try:
+            tracker_res = results['MotChallenge2DBox'][self.tracker_name]['COMBINED_SEQ']['pedestrian']
+            seq_res = results['MotChallenge2DBox'][self.tracker_name]
+
+            for seq_name in valid:
+                if seq_name in seq_res:
+                    print(f"\n🎥 Vista / Clip: [{seq_name}]")
+                    metrics_data = seq_res[seq_name]['pedestrian']
+
+                    hota = metrics_data['HOTA']['HOTA'][0] * 100
+                    deta = metrics_data['HOTA']['DetA'][0] * 100
+                    mota = metrics_data['CLEAR']['MOTA'] * 100
+                    idf1 = metrics_data['Identity']['IDF1'] * 100
+                    idsw = int(metrics_data['CLEAR']['IDSW'])
+                    fp = int(metrics_data['CLEAR']['CLR_FP'])
+                    fn = int(metrics_data['CLEAR']['CLR_FN'])
+
+                    print(f"   • HOTA:  {hota:.2f}%")
+                    print(f"   • DetA:  {deta:.2f}%")
+                    print(f"   • MOTA:  {mota:.2f}%")
+                    print(f"   • IDF1:  {idf1:.2f}%")
+                    print(f"   • IDsw:  {idsw}")
+                    print(f"   • FP / FN: {fp} / {fn}")
+
+            print(f"\n----------------------------------------------")
+            print(f" 📊 RISULTATO COMBINATO (OVERALL)")
+            print(f"----------------------------------------------")
+            comb_hota = tracker_res['HOTA']['HOTA'][0] * 100
+            comb_deta = tracker_res['HOTA']['DetA'][0] * 100
+            comb_mota = tracker_res['CLEAR']['MOTA'] * 100
+            comb_idf1 = tracker_res['Identity']['IDF1'] * 100
+            comb_idsw = int(tracker_res['CLEAR']['IDSW'])
+            comb_fp = int(tracker_res['CLEAR']['CLR_FP'])
+            comb_fn = int(tracker_res['CLEAR']['CLR_FN'])
+
+            print(f"   • HOTA (Comb): {comb_hota:.2f}%")
+            print(f"   • DetA (Comb): {comb_deta:.2f}%")
+            print(f"   • MOTA (Comb): {comb_mota:.2f}%")
+            print(f"   • IDF1 (Comb): {comb_idf1:.2f}%")
+            print(f"   • IDsw (Comb): {comb_idsw}")
+            print(f"   • FP / FN (Comb): {comb_fp} / {comb_fn}")
+            print(f"==============================================\n")
+
+        except Exception as e:
+            print(f"⚠️ Impossibile formattazione avanzata dei risultati: {e}")
+            print(results)
+
+        print("--- VALUTAZIONE COMPLETATA ---")
+
+
+def _build_default_geometry_processor():
+    try:
+        from core.geometry import GeometryProcessor
+    except Exception as exc:
+        print(f"⚠️ GeometryProcessor non disponibile: {exc}")
+        return None
+    return GeometryProcessor()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Valutazione triangolazione piedi 3D e tracking giocatori.")
+    parser.add_argument(
+        "--tracking",
+        type=str,
+        default="tracking_02",
+        help="Nome tracking da valutare (default: tracking_02)",
+    )
+    parser.add_argument("--tracker", type=str, default="baseline_bytetrack", help="Nome del tracker (es. bytetrack, botsort)")
+
+    args = parser.parse_args()
+
+    evaluator = MOTChallengeTrackerEvaluator(
+        tracking_name=args.tracking,
+        tracker_name=args.tracker,
+        geometry_processor=_build_default_geometry_processor(),
+    )
+    evaluator.evaluate()
