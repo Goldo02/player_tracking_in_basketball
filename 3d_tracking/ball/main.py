@@ -23,8 +23,36 @@ def main():
         default="tracking_02", 
         help="Nome della cartella di tracking (es. tracking_02, tracking_03, ecc.)"
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Abilita i print di debug dettagliati frame-per-frame (default: False)"
+    )
+    parser.add_argument(
+        "--show-reproj-outliers",
+        action="store_true",
+        default=True,
+        help="Stampa a terminale i frame con errore di riproiezione > soglia (default: True)"
+    )
+    parser.add_argument(
+        "--no-show-reproj-outliers",
+        action="store_false",
+        dest="show_reproj_outliers",
+        help="Disabilita la stampa a terminale dei frame con errore di riproiezione elevato"
+    )
+    parser.add_argument(
+        "--reproj-threshold",
+        type=float,
+        default=15.0,
+        help="Soglia in pixel per gli errori di riproiezione elevati (default: 15.0 px)"
+    )
     args = parser.parse_args()
     tracking_folder_name = f"eval_data_{args.tracking}"
+
+    def debug_print(*args_p, **kwargs_p):
+        if args.debug:
+            print(*args_p, **kwargs_p)
 
     print(f"--> Esecuzione in corso per: {tracking_folder_name}")
 
@@ -81,9 +109,9 @@ def main():
         allowed_gt_sources = ['gt']
         dict_gt_full = merged_gt.set_index('frame_idx').to_dict('index')
         
-        print("\n" + "-"*50)
-        print(">>> ANALISI DEBUG DETTAGLIATA: GROUND TRUTH (GT) <<<")
-        print("-"*50)
+        debug_print("\n" + "-"*50)
+        debug_print(">>> ANALISI DEBUG DETTAGLIATA: GROUND TRUTH (GT) <<<")
+        debug_print("-"*50)
         
         all_frames_gt = sorted(merged_gt['frame_idx'].dropna().unique())
         
@@ -102,8 +130,8 @@ def main():
             can_pair_13_2 = has_13 and has_2
             
             if not can_pair_13_4 and not can_pair_13_2:
-                print(f"[GT] Frame {frame_idx}: SCARTATO -> Dati monocamera puri (Presenti solo: "
-                      f"{'Cam13 ' if has_13 else ''}{'Cam4 ' if has_4 else ''}{'Cam2' if has_2 else ''})")
+                debug_print(f"[GT] Frame {frame_idx}: SCARTATO -> Dati monocamera puri (Presenti solo: "
+                            f"{'Cam13 ' if has_13 else ''}{'Cam4 ' if has_4 else ''}{'Cam2' if has_2 else ''})")
                 continue
                 
             res = None
@@ -134,9 +162,9 @@ def main():
                 frames_gt.append(frame_idx)
                 points_gt_raw.append(res)
                 sources_gt.append(f"[{used_pair}]")
-                print(f"[GT] Frame {frame_idx}: ACCETTATO (usato {used_pair})")
+                debug_print(f"[GT] Frame {frame_idx}: ACCETTATO (usato {used_pair})")
             else:
-                print(f"[GT] Frame {frame_idx}: SCARTATO -> {failure_reason}")
+                debug_print(f"[GT] Frame {frame_idx}: SCARTATO -> {failure_reason}")
 
         if len(points_gt_raw) > 0:
             points_gt_raw = np.array(points_gt_raw)
@@ -189,9 +217,9 @@ def main():
         allowed_pred_sources = ['yolo_corrected', 'yolo_init']
         dict_pred_full = merged_pred.set_index('frame_idx').to_dict('index')
         
-        print("\n" + "-"*50)
-        print(">>> ANALISI DEBUG DETTAGLIATA: PREDICTIONS <<<")
-        print("-"*50)
+        debug_print("\n" + "-"*50)
+        debug_print(">>> ANALISI DEBUG DETTAGLIATA: PREDICTIONS <<<")
+        debug_print("-"*50)
         
         all_frames_pred = sorted(merged_pred['frame_idx'].dropna().unique())
         
@@ -210,8 +238,8 @@ def main():
             can_pair_13_4 = has_13 and has_4
             
             if not can_pair_13_2 and not can_pair_13_4:
-                print(f"[PRED] Frame {frame_idx}: SCARTATO -> Dati monocamera puri (Presenti solo: "
-                      f"{'Cam13 ' if has_13 else ''}{'Cam2 ' if has_2 else ''}{'Cam4' if has_4 else ''})")
+                debug_print(f"[PRED] Frame {frame_idx}: SCARTATO -> Dati monocamera puri (Presenti solo: "
+                            f"{'Cam13 ' if has_13 else ''}{'Cam2 ' if has_2 else ''}{'Cam4' if has_4 else ''})")
                 continue
                 
             res = None
@@ -242,30 +270,56 @@ def main():
                 frames_pred.append(frame_idx)
                 points_pred_raw.append(res)
                 sources_pred.append(f"[{used_pair}]")
-                print(f"[PRED] Frame {frame_idx}: ACCETTATO (usato {used_pair})")
+                debug_print(f"[PRED] Frame {frame_idx}: ACCETTATO (usato {used_pair})")
             else:
-                print(f"[PRED] Frame {frame_idx}: SCARTATO -> {failure_reason}")
+                debug_print(f"[PRED] Frame {frame_idx}: SCARTATO -> {failure_reason}")
 
         if len(points_pred_raw) > 0:
             points_pred_raw = np.array(points_pred_raw)
-            df_traj_pred = pd.DataFrame({'frame_idx': frames_pred, 'X': points_pred_raw[:, 0], 'Y': points_pred_raw[:, 1], 'Z': points_pred_raw[:, 2]})
-            df_traj_pred = df_traj_pred.set_index('frame_idx').reindex(range(min(frames_pred), max(frames_pred) + 1)).interpolate(method='linear', limit=10).dropna()
+            df_traj_pred = pd.DataFrame({
+                'frame_idx': frames_pred, 
+                'X': points_pred_raw[:, 0], 
+                'Y': points_pred_raw[:, 1], 
+                'Z': points_pred_raw[:, 2],
+                'source_pair': sources_pred
+            })
+            df_traj_pred = df_traj_pred.set_index('frame_idx').reindex(range(min(frames_pred), max(frames_pred) + 1))
+            df_traj_pred['source_pair'] = df_traj_pred['source_pair'].ffill().bfill()
             
-            w_len_pred = min(15, len(df_traj_pred) if len(df_traj_pred) % 2 != 0 else len(df_traj_pred) - 1)
-            if w_len_pred >= 5 and len(df_traj_pred) >= w_len_pred:
-                s_x_pred = savgol_filter(df_traj_pred['X'], w_len_pred, 3)
-                s_y_pred = savgol_filter(df_traj_pred['Y'], w_len_pred, 3)
-                s_z_pred = savgol_filter(df_traj_pred['Z'], w_len_pred, 3)
+            df_traj_pred_interp = df_traj_pred[['X', 'Y', 'Z']].interpolate(method='linear', limit=10).dropna()
+            
+            w_len_pred = min(15, len(df_traj_pred_interp) if len(df_traj_pred_interp) % 2 != 0 else len(df_traj_pred_interp) - 1)
+            if w_len_pred >= 5 and len(df_traj_pred_interp) >= w_len_pred:
+                s_x_pred = savgol_filter(df_traj_pred_interp['X'], w_len_pred, 3)
+                s_y_pred = savgol_filter(df_traj_pred_interp['Y'], w_len_pred, 3)
+                s_z_pred = savgol_filter(df_traj_pred_interp['Z'], w_len_pred, 3)
             else:
-                s_x_pred, s_y_pred, s_z_pred = df_traj_pred['X'].values, df_traj_pred['Y'].values, df_traj_pred['Z'].values
+                s_x_pred, s_y_pred, s_z_pred = df_traj_pred_interp['X'].values, df_traj_pred_interp['Y'].values, df_traj_pred_interp['Z'].values
             
-            pred_data_tuple = (s_x_pred, s_y_pred, s_z_pred, df_traj_pred, sources_pred)
-            df_traj_pred_savgol = pd.DataFrame({'frame_idx': df_traj_pred.index, 'X': s_x_pred, 'Y': s_y_pred, 'Z': s_z_pred})
+            pred_data_tuple = (s_x_pred, s_y_pred, s_z_pred, df_traj_pred_interp, sources_pred)
+            df_traj_pred_savgol = pd.DataFrame({
+                'frame_idx': df_traj_pred_interp.index, 
+                'X': s_x_pred, 
+                'Y': s_y_pred, 
+                'Z': s_z_pred,
+                'source_pair': df_traj_pred.loc[df_traj_pred_interp.index, 'source_pair'].values
+            })
 
-    print("\n" + "="*50 + "\n")
+    debug_print("\n" + "="*50 + "\n")
 
     if df_traj_pred_savgol is not None and df_traj_gt_savgol is not None:
-        evaluator = TrajectoryEvaluator(df_traj_gt_savgol)
+        gt_2d_dict = {
+            2: df_gt2 if 'df_gt2' in locals() else None,
+            4: df_gt4 if 'df_gt4' in locals() else None,
+            13: df_gt13 if 'df_gt13' in locals() else None,
+        }
+        evaluator = TrajectoryEvaluator(
+            df_traj_gt_savgol,
+            geometry_processor=geom,
+            gt_2d_dict=gt_2d_dict,
+            print_high_reproj_errors=args.show_reproj_outliers,
+            reproj_error_threshold=args.reproj_threshold,
+        )
         evaluator.print_final_report(df_traj_pred_savgol, df_traj_gt_savgol)
 
     if df_traj_gt_savgol is not None:
