@@ -50,7 +50,6 @@ class MOTChallengeResultExporter:
                     else:
                         slot_id = int(key) if isinstance(key, (int, float)) else 0
 
-                # --- CORRETTO QUI: Aggiungiamo +1 per far partire gli ID da 1 anziché da 0 ---
                 adjusted_id = int(slot_id) + 1
 
                 x1, y1, w, h = -1.0, -1.0, -1.0, -1.0
@@ -69,7 +68,7 @@ class MOTChallengeResultExporter:
                         pass
 
                 record_sampled = [
-                    int(self.gt_frame_counter), adjusted_id,  # Usiamo l'ID corretto
+                    int(self.gt_frame_counter), adjusted_id,
                     x1, y1, w, h, confidence,
                     x_w, y_w, z_w
                 ]
@@ -87,8 +86,6 @@ class MOTChallengeResultExporter:
         output_txt_path = os.path.join(base_dir, "out.txt")
         with open(output_txt_path, 'w', encoding='utf-8') as f:
             for r in self.records_sampled:
-                # Formato a 11 colonne: x1, y1, w, h impostati a -1.00; X, Y, Z in metri nelle colonne 8, 9, 10
-                # r = [frame, id, x1, y1, w, h, conf, x_w, y_w, z_w]
                 class_id = 1
                 f.write(f"{int(r[0])},{int(r[1])},{r[2]:.2f},{r[3]:.2f},{r[4]:.2f},{r[5]:.2f},{r[6]:.4f},{class_id},{r[7]:.4f},{r[8]:.4f},{r[9]:.4f}\n")
         
@@ -96,11 +93,6 @@ class MOTChallengeResultExporter:
 
 
 class MotChallenge3DBox(trackeval.datasets.MotChallenge2DBox):
-    """
-    Dataset per la valutazione 3D nativa dei giocatori in TrackEval.
-    Legge le coordinate 3D metriche (X, Y, Z) in metri dal file di testo anziché le bounding box 2D.
-    Utilizza la distanza euclidea nello spazio 3D del campo per calcolare la similarità tra rilevamenti.
-    """
     def __init__(self, config=None):
         super().__init__(config)
         self.zero_distance = self.config.get('ZERO_DISTANCE', 2.0)
@@ -224,7 +216,7 @@ class MOTChallengeTrackerEvaluator:
             'SEQ_INFO': {seq: None for seq in valid},
             'SKIP_SPLIT_FOL': True,
             'PRINT_CONFIG': False,
-            'ZERO_DISTANCE': 2.0,  # Distanza di cutoff a 2 metri (sim = max(0, 1 - dist/2.0))
+            'ZERO_DISTANCE': 2.0,
         }
 
         dataset = MotChallenge3DBox(dataset_config)
@@ -305,13 +297,38 @@ if __name__ == "__main__":
         default="tracking_02",
         help="Nome tracking da valutare (default: tracking_02)",
     )
-    parser.add_argument("--tracker", type=str, default="baseline_bytetrack", help="Nome del tracker (es. bytetrack, botsort)")
+    parser.add_argument(
+        "--pipeline", "--tracker", 
+        dest="pipeline", 
+        type=str, 
+        default=None, 
+        help="Nome della pipeline / tracker da valutare (se non specificato, esegue tutte le pipeline predefinite)"
+    )
 
     args = parser.parse_args()
 
-    evaluator = MOTChallengeTrackerEvaluator(
-        tracking_name=args.tracking,
-        tracker_name=args.tracker,
-        geometry_processor=_build_default_geometry_processor(),
-    )
-    evaluator.evaluate()
+    # Lista delle pipeline predefinite da eseguire se nessuna viene passata da riga di comando
+    DEFAULT_PIPELINES = [
+        "baseline_bytetrack",
+        "baseline_botsort",
+        "baseline_deepocsort",
+        "bytetrack_slot_dist",
+        "botsort_my_reid",
+        "botsort_reid_slot_dist"
+    ]
+
+    # Se --pipeline non è stato specificato (è None), usiamo la lista predefinita
+    pipelines_to_evaluate = [args.pipeline] if args.pipeline is not None else DEFAULT_PIPELINES
+
+    print(f"\n🚀 Avvio valutazione per {len(pipelines_to_evaluate)} pipeline: {pipelines_to_evaluate}")
+
+    for pipeline_name in pipelines_to_evaluate:
+        try:
+            evaluator = MOTChallengeTrackerEvaluator(
+                tracking_name=args.tracking,
+                tracker_name=pipeline_name,
+                geometry_processor=_build_default_geometry_processor(),
+            )
+            evaluator.evaluate()
+        except Exception as e:
+            print(f"❌ Errore durante la valutazione della pipeline '{pipeline_name}': {e}")

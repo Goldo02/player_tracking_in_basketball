@@ -8,6 +8,7 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
     Scansiona la cartella delle label YOLO di Roboflow.
     Il primo elemento è il Class ID: se è 0 (palla) viene ignorato, 
     se è >= 1 viene tenuto come giocatore.
+    Crea inoltre il file seqinfo.ini richiesto da TrackEval.
     """
     pattern = re.compile(r"(out\d+)_frame_(\d+)_png")
     video_groups = {}
@@ -34,11 +35,14 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
     for video_name, frames in video_groups.items():
         print(f"\nElaborazione video: {video_name} ({len(frames)} frame trovati)")
         
-        gt_output_dir = os.path.join(output_base_dir, "gt", video_name, "gt")
+        # Directory di output per il ground truth di questa vista
+        video_gt_base = os.path.join(output_base_dir, "gt", video_name)
+        gt_output_dir = os.path.join(video_gt_base, "gt")
         os.makedirs(gt_output_dir, exist_ok=True)
         gt_output_file = os.path.join(gt_output_dir, "gt.txt")
         
         sorted_frames = sorted(frames.keys())
+        seq_length = len(sorted_frames)
         video_players = 0
         video_balls = 0
         
@@ -81,8 +85,24 @@ def create_mot_gt_from_yolo_no_ball(labels_dir: str, output_base_dir: str, img_w
                     out_file.write(f"{mot_frame_id},{track_id},{x_top_left:.2f},{y_top_left:.2f},"
                                    f"{w:.2f},{h:.2f},{conf},{mot_class_id},{visibility}\n")
                     
-        print(f"-> Creato: {gt_output_file}")
+        # --- Generazione automatica del file seqinfo.ini ---
+        seqinfo_path = os.path.join(video_gt_base, "seqinfo.ini")
+        seqinfo_content = f"""[Sequence]
+name={video_name}
+imDir=img1
+frameRate=25
+seqLength={seq_length}
+imWidth={img_width}
+imHeight={img_height}
+imExt=.jpg
+"""
+        with open(seqinfo_path, "w") as seq_file:
+            seq_file.write(seqinfo_content)
+
+        print(f"-> Creato GT: {gt_output_file}")
+        print(f"-> Creato SeqInfo: {seqinfo_path} (Lunghezza sequenza: {seq_length} frame)")
         print(f"   Giocatori salvati: {video_players} | Palle ignorate: {video_balls}")
+        
         total_players_saved += video_players
         total_balls_ignored += video_balls
 
@@ -110,13 +130,11 @@ if __name__ == "__main__":
     VIDEO_HEIGHT = 2160
     
     if args.tracking:
-        # Elabora solo la cartella specificata tramite argomento
         target_path = os.path.join(DATASET_ROOT, args.tracking)
         if not os.path.isdir(target_path) or not os.path.isdir(os.path.join(target_path, "labels")):
             raise ValueError(f"La cartella di tracking specificata '{args.tracking}' non esiste o non contiene una sottocartella 'labels'.")
         tracking_dirs = [target_path]
     else:
-        # Cerca tutte le cartelle che contengono una sottocartella 'labels' dentro ../../dataset/
         tracking_pattern = os.path.join(DATASET_ROOT, "tracking_*")
         tracking_dirs = [d for d in glob.glob(tracking_pattern) if os.path.isdir(os.path.join(d, "labels"))]
     

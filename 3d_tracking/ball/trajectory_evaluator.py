@@ -59,6 +59,8 @@ class TrajectoryEvaluator:
                     gt_lookup[(int(cam_id), f_idx)] = np.array([x_px, y_px], dtype=np.float32)
 
         errors = []
+        errors_by_cam = {2: [], 4: [], 13: []}
+        errors_by_pair = {'Cam13-Cam2': [], 'Cam13-Cam4': []}
         high_error_frames = []
 
         for _, row in merged_df.iterrows():
@@ -68,8 +70,10 @@ class TrajectoryEvaluator:
             pair_str = str(row.get('source_pair', row.get('source_pair_pred', ''))).strip()
             if 'Cam13-Cam2' in pair_str or '13-2' in pair_str:
                 active_cams = (13, 2)
+                pair_key = 'Cam13-Cam2'
             elif 'Cam13-Cam4' in pair_str or '13-4' in pair_str:
                 active_cams = (13, 4)
+                pair_key = 'Cam13-Cam4'
             else:
                 continue
 
@@ -91,6 +95,10 @@ class TrajectoryEvaluator:
                     if np.isfinite(px_pred).all() and np.isfinite(px_gt).all():
                         err = float(np.linalg.norm(px_pred - px_gt))
                         errors.append(err)
+                        if cam_id in errors_by_cam:
+                            errors_by_cam[cam_id].append(err)
+                        if pair_key in errors_by_pair:
+                            errors_by_pair[pair_key].append(err)
                         if err > self.reproj_error_threshold:
                             high_error_frames.append((frame_idx, cam_id, err))
                 except Exception:
@@ -107,10 +115,39 @@ class TrajectoryEvaluator:
             return None
 
         err_arr = np.array(errors, dtype=np.float32)
+
+        per_cam_stats = {}
+        for c_id, err_list in errors_by_cam.items():
+            if err_list:
+                arr = np.array(err_list, dtype=np.float32)
+                per_cam_stats[c_id] = {
+                    "mean": float(np.mean(arr)),
+                    "median": float(np.median(arr)),
+                    "max": float(np.max(arr)),
+                    "std": float(np.std(arr)),
+                    "count": len(arr)
+                }
+
+        per_pair_stats = {}
+        for p_key, err_list in errors_by_pair.items():
+            if err_list:
+                arr = np.array(err_list, dtype=np.float32)
+                per_pair_stats[p_key] = {
+                    "mean": float(np.mean(arr)),
+                    "median": float(np.median(arr)),
+                    "max": float(np.max(arr)),
+                    "std": float(np.std(arr)),
+                    "count": len(arr)
+                }
+
         return {
             "mean_px": float(np.mean(err_arr)),
+            "median_px": float(np.median(err_arr)),
             "max_px": float(np.max(err_arr)),
+            "std_px": float(np.std(err_arr)),
             "count": int(len(err_arr)),
+            "per_cam": per_cam_stats,
+            "per_pair": per_pair_stats
         }
 
     def evaluate_pair(self, df_pred, df_gt):
@@ -154,24 +191,57 @@ class TrajectoryEvaluator:
         }
 
         if reproj is not None:
+            res["reproj_details"] = reproj
             res["reproj_mean_px"] = reproj["mean_px"]
+            res["reproj_median_px"] = reproj["median_px"]
             res["reproj_max_px"] = reproj["max_px"]
+            res["reproj_std_px"] = reproj["std_px"]
 
         return res
 
     def print_final_report(self, df_pred_savgol, df_gt_savgol):
-        """Stampa esclusivamente il report finale tra le traiettorie filtrate."""
+        """Stampa la diagnosi completa dell'errore di riproiezione e delle metriche 3D."""
         res = self.evaluate_pair(df_pred_savgol, df_gt_savgol)
 
-        print("\n" + "="*65)
-        print(f"{'REPORT FINALE: Savgol Predicted vs Savgol Ground Truth':^65}")
-        print("="*65)
-        print(f"    - RMSE 3D Totale:        {res['rmse_3d']:.4f} metri")
-        print(f"    - RMSE Orizzontale (XY): {res['rmse_xy']:.4f} metri")
-        print(f"    - RMSE Verticale (Z):    {res['rmse_z']:.4f} metri")
-        if "reproj_mean_px" in res:
-            print(f"    - Reprojection Error:    {res['reproj_mean_px']:.2f} px (Max: {res['reproj_max_px']:.2f} px)")
-        print(f"    - Frame in comune:       {res['common_points']}")
-        print(f"    - Recall temporale:      {res['recall']:.2f}% (sul GT)")
-        print(f"    - Precisione stima:      {res['precision']:.2f}% (sulle predizioni)")
-        print("="*65 + "\n")
+        print("\n" + "="*70)
+        print(f"{'DIAGNOSTICA & EVALUATION BALL TRACKING 3D':^70}")
+        print("="*70)
+        print(" 🎯 ERRORE DI POSIZIONE 3D (RMSE vs Ground Truth):")
+        print(f"    • RMSE 3D Totale:        {res['rmse_3d']:.4f} metri ({res['rmse_3d']*100:.2f} cm)")
+        print(f"    • RMSE Orizzontale (XY): {res['rmse_xy']:.4f} metri ({res['rmse_xy']*100:.2f} cm)")
+        print(f"    • RMSE Verticale (Z):    {res['rmse_z']:.4f} metri ({res['rmse_z']*100:.2f} cm)")
+
+        if "reproj_details" in res:
+            det = res["reproj_details"]
+            print("\n 📐 DIAGNOSTICA REPROJECTION ERROR 2D (Sulle telecamere attive):")
+            print(f"    • Errore Medio (Mean):   {det['mean_px']:.2f} px")
+            print(f"    • Errore Mediano:        {det['median_px']:.2f} px")
+            print(f"    • Deviazione Standard:   {det['std_px']:.2f} px")
+            print(f"    • Errore Massimo (Max):  {det['max_px']:.2f} px")
+            print(f"    • Proiezioni Valutate:   {det['count']}")
+
+            if det.get("per_cam"):
+                print("\n 🎥 BREAKDOWN PER SINGOLA TELECAMERA:")
+                print("   " + "-"*60)
+                print(f"   | {'Camera':^10} | {'Media (px)':^11} | {'Mediana (px)':^12} | {'Max (px)':^10} | {'Count':^7} |")
+                print("   " + "-"*60)
+                for cam_id in sorted(det["per_cam"].keys()):
+                    c_stat = det["per_cam"][cam_id]
+                    print(f"   | {f'Camera {cam_id}':^10} | {c_stat['mean']:11.2f} | {c_stat['median']:12.2f} | {c_stat['max']:10.2f} | {c_stat['count']:7d} |")
+                print("   " + "-"*60)
+
+            if det.get("per_pair"):
+                print("\n 🔗 BREAKDOWN PER COPPIA DI TRIANGOLAZIONE:")
+                print("   " + "-"*60)
+                print(f"   | {'Coppia':^12} | {'Media (px)':^11} | {'Mediana (px)':^12} | {'Max (px)':^10} | {'Count':^7} |")
+                print("   " + "-"*60)
+                for pair_key in sorted(det["per_pair"].keys()):
+                    p_stat = det["per_pair"][pair_key]
+                    print(f"   | {pair_key:^12} | {p_stat['mean']:11.2f} | {p_stat['median']:12.2f} | {p_stat['max']:10.2f} | {p_stat['count']:7d} |")
+                print("   " + "-"*60)
+
+        print("\n 📊 METRICHE TEMPORALI:")
+        print(f"    • Frame in comune:       {res['common_points']}")
+        print(f"    • Recall temporale:      {res['recall']:.2f}% (sul GT)")
+        print(f"    • Precisione stima:      {res['precision']:.2f}% (sulle predizioni)")
+        print("="*70 + "\n")

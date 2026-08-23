@@ -47,6 +47,12 @@ def main():
         default=15.0,
         help="Soglia in pixel per gli errori di riproiezione elevati (default: 15.0 px)"
     )
+    parser.add_argument(
+        "--no-display",
+        action="store_true",
+        default=False,
+        help="Non aprire automaticamente il browser dopo aver salvato il grafico HTML"
+    )
     args = parser.parse_args()
     tracking_folder_name = f"eval_data_{args.tracking}"
 

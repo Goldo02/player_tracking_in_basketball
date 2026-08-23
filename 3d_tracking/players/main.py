@@ -67,8 +67,8 @@ def load_predictions(path: str):
     return by_frame
 
 
-def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_frames: int | None = None, debug_frame_limit: int = 3):
-    data_dir = PROJECT_ROOT / "2d_tracking" / "players" / "person_evaluation_data" / tracking_name / "predictions" / "baseline_bytetrack" / "data"
+def collect_3d_player_tracks(tracking_name: str, pipeline: str = "baseline_bytetrack", max_match_distance=20.0, max_frames: int | None = None, debug_frame_limit: int = 3):
+    data_dir = PROJECT_ROOT / "2d_tracking" / "players" / "person_evaluation_data" / tracking_name / "predictions" / pipeline / "data"
     if not data_dir.exists():
         raise FileNotFoundError(f"Directory delle predizioni non trovata: {data_dir}")
 
@@ -103,7 +103,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
         exporter.add_tracks(frame_idx, current_boxes)
 
     clip_name = tracking_name.replace("eval_data_", "") if tracking_name.startswith("eval_data_") else tracking_name
-    exporter.save(clip_name, tracker_name="baseline_bytetrack")
+    exporter.save(clip_name, tracker_name=pipeline)
 
     return defaultdict(list), frame_player_boxes
 
@@ -111,6 +111,7 @@ def collect_3d_player_tracks(tracking_name: str, max_match_distance=20.0, max_fr
 def parse_args():
     parser = argparse.ArgumentParser(description="Triangolazione 3D dei giocatori da viste multiple.")
     parser.add_argument("--tracking", type=str, default="tracking_02", help="Nome della cartella di tracking")
+    parser.add_argument("--pipeline", type=str, default="baseline_botsort", help="Nome della pipeline/predizione 2D da utilizzare")
     parser.add_argument("--match-distance", type=float, default=35.0, help="Soglia massima di distanza in pixel")
     parser.add_argument("--max-frames", type=int, default=None, help="Esegue l'algoritmo fino a questo numero di frame")
     parser.add_argument("--debug-frame-limit", type=int, default=3, help="Stampa il dettaglio dei primi N frame")
@@ -124,6 +125,7 @@ def main():
     tracking_name = f"eval_data_{args.tracking}"
     track_history, frame_player_boxes = collect_3d_player_tracks(
         tracking_name,
+        pipeline=args.pipeline,
         max_match_distance=args.match_distance,
         max_frames=args.max_frames,
         debug_frame_limit=args.debug_frame_limit,

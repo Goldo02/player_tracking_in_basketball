@@ -200,6 +200,10 @@ class MultiViewHomographyFusion:
             # Fallback su omografia se c'è 1 sola vista o fallisce la triangolazione
             if xyz is None:
                 xyz = pixel_homography_to_meters(cluster["court_pos"])
+                # print(f"⚠️ Fallback attivato per cluster con {len(cam_list)} viste!")
+            else:
+                pass
+                # print(f"✅ Triangolazione 3D riuscita!")
 
             primary_ref_id = sources_map.get("out13", list(sources_map.values())[0])
 
