@@ -2,6 +2,28 @@
 
 A software designed for 2D multi-object tracking of players, referees and the basketball in a basketball match, enabling 3D position reconstruction using a synchronized multi-camera setup. You can find the visual results [here](https://drive.google.com/drive/folders/1YeTwtjxFywCDy8DmbX0-ME2CHEqEti_V?usp=sharing).
 
+## 🎥 Visual Results
+
+### 🏀 2D Ball Tracking
+<p align="center">
+  <img src="./previews/2d_ball_right.gif" width="32%" alt="2D Ball Right View" />
+  <img src="./previews/2d_ball_frontal.gif" width="32%" alt="2D Ball Frontal View" />
+  <img src="./previews/2d_ball_left.gif" width="32%" alt="2D Ball Left View" />
+</p>
+
+### 🏃 2D Players Tracking
+<p align="center">
+  <img src="./previews/2d_player_right.gif" width="32%" alt="2D Player Right View" />
+  <img src="./previews/2d_player_frontal.gif" width="32%" alt="2D Player Frontal View" />
+  <img src="./previews/2d_player_left.gif" width="32%" alt="2D Player Left View" />
+</p>
+
+### 🌐 3D Reconstruction
+<p align="center">
+  <img src="./previews/3d_ball.jpg" width="48%" alt="3D Ball Reconstruction" />
+  <img src="./previews/3d_player.gif" width="48%" alt="3D Player Reconstruction" />
+</p>
+
 ## ⚙️ Setup & Installation
 
 Follow these steps to set up the environment and run the project locally:
